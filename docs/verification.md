@@ -25,13 +25,13 @@ The native integration suite passed with no QML scene warnings or errors. Qt tri
 
 The portal selection receipt was response code 0 with `Motion & logo.oma`. The requester was a small GLib test client, so it remained connected for the complete portal request.
 
-![Grid thumbnails](grid-thumbnails.png)
+![Flea grid view displaying native rendered thumbnails for Motion & logo.oma, Motion cloud.oma, and Static # card.oma](grid-thumbnails.png)
 
-![Static Quick Look](static-quicklook.png)
+![Flea Quick Look overlay displaying the static 2000 x 2000 Omadesign logo from Static # card.oma with dimensions caption below](static-quicklook.png)
 
-![Motion Quick Look](motion-quicklook.png)
+![Flea Quick Look overlay displaying the animated Motion cloud.oma artwork above the 0:01 / 0:02 playback scrubber](motion-quicklook.png)
 
-![Column preview](column-preview.png)
+![Flea column view with Motion cloud.oma selected and the right-hand inspector column showing the paused 0:00 / 0:02 transport bar and file metadata](column-preview.png)
 
 ## Desktop replacement
 

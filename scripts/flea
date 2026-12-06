@@ -1,10 +1,86 @@
 #!/usr/bin/env bash
+# Managed by flea-omadesign
 set -euo pipefail
-plugin="${XDG_DATA_HOME:-$HOME/.local/share}/flea-omadesign/plugin"
-if "$plugin/scripts/refresh.sh"; then
-  export FLEA_UI="${XDG_DATA_HOME:-$HOME/.local/share}/flea-omadesign/ui"
+
+DEFAULT_STATE=""
+
+if [[ -z "${HOME:-}" || "$HOME" != /* || "$HOME" == "/" || "$HOME" == *$'\n'* ]]; then
+  echo 'flea-omadesign: HOME must be a valid absolute path.' >&2
+  exit 1
+fi
+
+flea_system_bin="${FLEA_SYSTEM_BIN:-/usr/bin/flea}"
+if [[ "$flea_system_bin" != /* || "$flea_system_bin" == *$'\n'* ]]; then
+  echo 'flea-omadesign: FLEA_SYSTEM_BIN must be an absolute path.' >&2
+  exit 1
+fi
+
+valid_xdg_dir() {
+  local val="$1" fallback="$2"
+  if [[ -n "$val" && "$val" == /* && "$val" != "/" && "$val" != *$'\n'* ]]; then
+    printf '%s' "${val%/}"
+  else
+    printf '%s' "$fallback"
+  fi
+}
+
+self_dir=$(cd -- "$(dirname -- "$0")" && pwd)
+self_plugin=$(cd -- "$self_dir/.." && pwd)
+self_plugin_base=$(basename -- "$self_plugin")
+self_state=$(dirname -- "$self_plugin")
+if [[ -x "$self_dir/refresh.sh" ]] \
+  && [[ "$self_plugin_base" == plugin || "$self_plugin_base" == plugin.new.* ]] \
+  && [[ "$self_state" == /*/flea-omadesign ]]; then
+  plugin="$self_plugin"
+  state="$self_state"
 else
-  echo 'flea-omadesign: the installed Flea UI changed; opening the packaged UI until the adapter is updated.' >&2
+  xdg_data=$(valid_xdg_dir "${XDG_DATA_HOME:-}" "")
+  if [[ -n "$xdg_data" && -x "$xdg_data/flea-omadesign/plugin/scripts/refresh.sh" ]]; then
+    state="$xdg_data/flea-omadesign"
+  elif [[ -n "$DEFAULT_STATE" ]]; then
+    state="$DEFAULT_STATE"
+  else
+    state="${HOME%/}/.local/share/flea-omadesign"
+  fi
+  plugin="$state/plugin"
+fi
+
+case ":${PATH:-}:" in
+  *":/usr/local/bin:"*) ;;
+  *) export PATH="${PATH:+$PATH:}/usr/local/bin" ;;
+esac
+
+rc=0
+if [[ -x "$plugin/scripts/refresh.sh" ]]; then
+  "$plugin/scripts/refresh.sh" || rc=$?
+else
+  rc=127
+fi
+
+if [[ "$rc" -eq 0 && -f "$state/ui/boot/shell.qml" ]]; then
+  export FLEA_UI="$state/ui"
+else
+  if [[ "$rc" -eq 2 ]]; then
+    echo "flea-omadesign: the installed Flea UI changed; opening the packaged UI until the adapter is updated. Run $plugin/scripts/refresh.sh for details." >&2
+    (dbus-update-activation-environment FLEA_UI= >/dev/null 2>&1 || true)
+    (systemctl --user unset-environment FLEA_UI >/dev/null 2>&1 || true)
+    if [[ -n "${WAYLAND_DISPLAY:-}${DISPLAY:-}" && -d "$state" && ! -L "$state" ]] && command -v notify-send >/dev/null 2>&1; then
+      stamp=$(stat -c '%Y:%s' "$flea_system_bin" 2>/dev/null || echo 'unknown')
+      notified=""
+      if [[ -f "$state/notified.stamp" && ! -L "$state/notified.stamp" ]]; then
+        notified=$(<"$state/notified.stamp") || notified=""
+      fi
+      if [[ "$notified" != "$stamp" ]]; then
+        (notify-send -a 'Flea Omadesign' 'Omadesign preview adapter needs update' \
+          'Flea updated its UI; Flea opened with its packaged UI until flea-omadesign is updated.' \
+          >/dev/null 2>&1 || true)
+        (printf '%s\n' "$stamp" > "$state/notified.stamp.tmp" && mv -f "$state/notified.stamp.tmp" "$state/notified.stamp") 2>/dev/null || true
+      fi
+    fi
+  else
+    echo "flea-omadesign: failed to refresh the UI overlay (exit $rc); opening the packaged UI. Run $plugin/scripts/refresh.sh for details." >&2
+  fi
   unset FLEA_UI
 fi
-exec /usr/bin/flea "$@"
+
+exec "$flea_system_bin" "$@"

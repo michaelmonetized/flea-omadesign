@@ -1,0 +1,791 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+root=$(cd -- "$(dirname -- "$0")/.." && pwd)
+if [[ -x /usr/bin/node ]]; then
+  node_bin=/usr/bin/node
+elif [[ -x /usr/local/bin/node ]]; then
+  node_bin=/usr/local/bin/node
+else
+  node_bin=$(command -v node)
+fi
+
+tmp=$(mktemp -d)
+bg_pids=()
+cleanup() {
+  for pid in "${bg_pids[@]:-}"; do
+    [[ -n "$pid" ]] && kill "$pid" 2>/dev/null || true
+  done
+  rm -rf -- "$tmp"
+}
+trap cleanup EXIT
+
+echo '=== 1. Syntax, XML, and Qt 6 QML lint ==='
+for sh_file in \
+  "$root/scripts/build.sh" \
+  "$root/scripts/flea" \
+  "$root/scripts/flea-toggle" \
+  "$root/scripts/install.sh" \
+  "$root/scripts/refresh.sh" \
+  "$root/scripts/uninstall.sh" \
+  "$root/tests/native.sh" \
+  "$root/tests/render.sh" \
+  "$root/tests/offline.sh"; do
+  bash -n "$sh_file"
+done
+
+for js_file in \
+  "$root/scripts/overlay.mjs" \
+  "$root/tests/native-driver.mjs" \
+  "$root/tests/project-fonts.mjs"; do
+  "$node_bin" --check "$js_file"
+done
+
+if command -v xmllint >/dev/null 2>&1; then
+  xmllint --noout "$root/packaging/omadesign.xml"
+fi
+
+qmllint_qt6=""
+if [[ -x /usr/lib/qt6/bin/qmllint ]]; then
+  qmllint_qt6=/usr/lib/qt6/bin/qmllint
+elif command -v qmllint6 >/dev/null 2>&1; then
+  qmllint_qt6=$(command -v qmllint6)
+fi
+if [[ -n "$qmllint_qt6" ]]; then
+  qml_dir="$tmp/qml-lint"
+  mkdir -p "$qml_dir/js" "$qml_dir/Quickshell/Io"
+  cp "$root/ui/OmaQueue.js" "$root/ui/OmaRender.qml" "$root/ui/OmaThumbnail.qml" "$root/ui/PreviewOma.qml" "$qml_dir/"
+  cat > "$qml_dir/js/Format.js" <<'JS'
+.pragma library
+function fileUri(p) { return "file://" + p; }
+JS
+  cat > "$qml_dir/MediaStrip.qml" <<'QML'
+import QtQuick
+Item {
+    property bool playing: false
+    property int position: 0
+    property int duration: 0
+    property bool framed: false
+    signal toggled()
+    signal seeked(int ms)
+}
+QML
+  cat > "$qml_dir/Theme.qml" <<'QML'
+pragma Singleton
+import QtQuick
+QtObject {
+    readonly property QtObject color: QtObject {
+        readonly property color background: "#111111"
+        readonly property color error: "#ff5555"
+        readonly property color muted: "#999999"
+    }
+    readonly property QtObject spacing: QtObject {
+        readonly property int gap: 8
+        readonly property int hairline: 1
+    }
+    readonly property QtObject font: QtObject {
+        readonly property string family: "sans-serif"
+        readonly property int body: 14
+        readonly property int caption: 12
+    }
+    readonly property int chromeHeight: 28
+}
+QML
+  cat > "$qml_dir/qmldir" <<'QMLDIR'
+singleton Theme 1.0 Theme.qml
+MediaStrip 1.0 MediaStrip.qml
+OmaRender 1.0 OmaRender.qml
+OmaThumbnail 1.0 OmaThumbnail.qml
+PreviewOma 1.0 PreviewOma.qml
+QMLDIR
+  cat > "$qml_dir/Quickshell/Io/qmldir" <<'QMLDIR'
+module Quickshell.Io
+Process 1.0 Process.qml
+StdioCollector 1.0 StdioCollector.qml
+QMLDIR
+  cat > "$qml_dir/Quickshell/Io/Process.qml" <<'QML'
+import QtQuick
+QtObject {
+    property var command: []
+    property bool running: false
+    property var stdout: null
+    property var stderr: null
+    signal exited(int code, int status)
+}
+QML
+  cat > "$qml_dir/Quickshell/Io/StdioCollector.qml" <<'QML'
+import QtQuick
+QtObject {
+    property bool waitForEnd: false
+    property string text: ""
+}
+QML
+  "$qmllint_qt6" -I "$qml_dir" \
+    "$qml_dir/OmaQueue.js" \
+    "$qml_dir/OmaRender.qml" \
+    "$qml_dir/OmaThumbnail.qml" \
+    "$qml_dir/PreviewOma.qml"
+  echo 'Qt 6 qmllint passed.'
+fi
+
+echo '=== 2. OmaQueue.js concurrency scheduler tests ==='
+"$node_bin" - "$root/ui/OmaQueue.js" <<'JS'
+const fs = require('node:fs');
+const vm = require('node:vm');
+const assert = require('node:assert/strict');
+
+const source = fs.readFileSync(process.argv[2], 'utf8').replace(/^\.pragma library\s*\n/, '');
+const ctx = vm.createContext({});
+vm.runInContext(source, ctx);
+
+// Thumbnail lane caps at 2.
+const started = [];
+const t1 = ctx.nextToken();
+const t2 = ctx.nextToken();
+const t3 = ctx.nextToken();
+ctx.enqueue('thumbnail-cached', t1, () => started.push('t1'));
+ctx.enqueue('thumbnail-cached', t2, () => started.push('t2'));
+ctx.enqueue('thumbnail-cached', t3, () => started.push('t3'));
+assert.deepEqual(started, ['t1', 't2']);
+assert.equal(ctx.activeCount('thumbnail-cached'), 2);
+assert.equal(ctx.queuedCount('thumbnail-cached'), 1);
+
+// Cancelling queued job prevents it from starting; releasing t1 leaves slot open.
+const t4 = ctx.nextToken();
+ctx.enqueue('thumbnail-cached', t4, () => started.push('t4'));
+ctx.cancel('thumbnail-cached', t3);
+assert.equal(ctx.queuedCount('thumbnail-cached'), 1);
+ctx.release('thumbnail-cached', t1);
+assert.deepEqual(started, ['t1', 't2', 't4']);
+
+// Idempotent double release must not underflow or corrupt counts.
+ctx.release('thumbnail-cached', t1);
+ctx.release('thumbnail-cached', 99999);
+assert.equal(ctx.activeCount('thumbnail-cached'), 2);
+ctx.release('thumbnail-cached', t2);
+ctx.release('thumbnail-cached', t4);
+assert.equal(ctx.activeCount('thumbnail-cached'), 0);
+
+// Preview lane caps at 1.
+const pStarted = [];
+const p1 = ctx.nextToken();
+const p2 = ctx.nextToken();
+ctx.enqueue('preview', p1, () => pStarted.push('p1'));
+ctx.enqueue('preview', p2, () => pStarted.push('p2'));
+assert.deepEqual(pStarted, ['p1']);
+assert.equal(ctx.activeCount('preview'), 1);
+assert.equal(ctx.queuedCount('preview'), 1);
+ctx.release('preview', p1);
+assert.deepEqual(pStarted, ['p1', 'p2']);
+ctx.release('preview', p2);
+assert.equal(ctx.activeCount('preview'), 0);
+console.log('OmaQueue.js tests passed.');
+JS
+
+echo '=== 3. Synthetic Flea UI fixture + overlay.mjs + native-driver.mjs ==='
+make_fake_flea_ui() {
+  local dir="$1"
+  mkdir -p "$dir/js" "$dir/boot"
+  printf 'import QtQuick\nItem {}\n' > "$dir/boot/shell.qml"
+  printf 'module Flea\nPreview 1.0 Preview.qml\n' > "$dir/qmldir"
+  cat > "$dir/js/Kinds.js" <<'EOF'
+const IMAGE = 1
+function quickLookKind(icon, name) {
+    return 0
+}
+EOF
+  cat > "$dir/js/Facts.js" <<'EOF'
+const IMAGE = 1
+const UNKNOWN_KIND = 0
+function fact(row, kindName) {
+    if (kindName === UNKNOWN_KIND) {
+        return 0
+    }
+    return 1
+}
+EOF
+  cat > "$dir/js/Thumbs.js" <<'EOF'
+function allowed(row, mode) {
+    return true
+}
+EOF
+  cat > "$dir/Preview.qml" <<'EOF'
+Item {
+    id: root
+    property string path: ""
+    property bool isImage: true
+    property bool isMedia: false
+    readonly property bool isPdf: false
+    readonly property int position: (root.isMedia && mediaLoader.item) ? mediaLoader.item.position : 0
+    readonly property int duration: (root.isMedia && mediaLoader.item) ? mediaLoader.item.duration : 0
+    function open() {
+        imageLoader.source = root.isImage ? "PreviewImage.qml" : ""
+    }
+    function togglePlay() {
+        if (root.isMedia && mediaLoader.item) mediaLoader.item.togglePlay()
+    }
+    function seekTo(ms) {
+        if (root.isMedia && mediaLoader.item) mediaLoader.item.seekTo(ms)
+    }
+}
+EOF
+  cat > "$dir/js/Focus.js" <<'EOF'
+function f(root) { return root.preview.isMedia && root.preview.isMedia }
+EOF
+  cat > "$dir/js/PreviewKeys.js" <<'EOF'
+function k(root) { return root.preview.isMedia }
+EOF
+  for f in Row.qml GridTile.qml ColumnRow.qml; do
+    cat > "$dir/$f" <<'EOF'
+Item {
+    id: root
+    property string thumb: ""
+    property string thumbnail: root.thumb
+    property string literalDollar: "$$$&"
+}
+EOF
+  done
+  for f in List.qml GridArea.qml; do
+    cat > "$dir/$f" <<'EOF'
+Item {
+    delegate: Row {
+        row: root.pane.rowFor(listingIndex)
+    }
+}
+EOF
+  done
+  cat > "$dir/ColumnPane.qml" <<'EOF'
+Item {
+    delegate: ColumnRow {
+            thumb: root.pane !== null && Thumbs.allowed(row, ViewState.thumbnailMode)
+    }
+}
+EOF
+  cat > "$dir/PickerList.qml" <<'EOF'
+Item {
+    delegate: Row {
+        row: cell.shownRow
+    }
+}
+EOF
+  cat > "$dir/PreviewColumn.qml" <<'EOF'
+Item {
+    id: root
+    property string path: ""
+    readonly property bool wantsThumb: true
+    function update() {
+        if (!root.manualHold && root.noThumbComing && root.previewState === Facts.IMAGE) {}
+    }
+    Item {
+            Image {
+                id: frameThumb
+            }
+            Text {
+                visible: root.previewState === Facts.ERROR || (root.previewState === Facts.UNSUPPORTED && !root.thumbShown)
+            }
+    }
+}
+EOF
+  cat > "$dir/Ipc.qml" <<'EOF'
+Item {
+    property IpcHandler flea: IpcHandler {
+        function ready(): bool { return true }
+    }
+    property var fleaWindow: null
+}
+EOF
+}
+
+fake_ui="$tmp/fake-flea-ui"
+make_fake_flea_ui "$fake_ui"
+# Make packaged files read-only (0444) to prove overlay.mjs & native-driver.mjs write atomically.
+find "$fake_ui" -type f -exec chmod 0444 {} +
+
+out_ui="$tmp/overlay-out"
+"$node_bin" "$root/scripts/overlay.mjs" "$fake_ui" "$out_ui" "$root"
+
+"$node_bin" - "$out_ui" <<'JS'
+const fs = require('node:fs');
+const path = require('node:path');
+const assert = require('node:assert/strict');
+const dir = process.argv[2];
+
+// Production Ipc.qml must NOT be patched by overlay.mjs.
+const ipc = fs.readFileSync(path.join(dir, 'Ipc.qml'), 'utf8');
+assert.ok(!ipc.includes('omaPreviewState'), 'production Ipc.qml must not expose test methods');
+
+// Row/GridTile/ColumnRow rewritten safely without breaking : root.thumb or root.thumbnail.
+for (const f of ['Row.qml', 'GridTile.qml', 'ColumnRow.qml']) {
+  const txt = fs.readFileSync(path.join(dir, f), 'utf8');
+  assert.ok(txt.includes('property string thumbnail: root.omaThumb'));
+  assert.ok(txt.includes('readonly property string omaThumb: omaThumbnail.item ? omaThumbnail.item.file : root.thumb'));
+  assert.ok(txt.includes('Accessible.ignored: true'));
+  assert.ok(txt.includes('property string literalDollar: "$$$&"'));
+}
+
+// PreviewColumn z:1 and settleMs = 250.
+const col = fs.readFileSync(path.join(dir, 'PreviewColumn.qml'), 'utf8');
+assert.ok(col.includes('z: 1'));
+assert.ok(col.includes('item.settleMs = 250'));
+
+// Preview.qml renderedFile + typeof guards.
+const prev = fs.readFileSync(path.join(dir, 'Preview.qml'), 'utf8');
+assert.ok(prev.includes('imageLoader.item.renderedFile !== undefined'));
+assert.ok(prev.includes('typeof imageLoader.item.togglePlay === "function"'));
+
+// OmaQueue.js copied cleanly outside qmldir .qml loop.
+assert.ok(fs.existsSync(path.join(dir, 'OmaQueue.js')));
+const qmldir = fs.readFileSync(path.join(dir, 'qmldir'), 'utf8');
+assert.ok(qmldir.includes('OmaRender 1.0 OmaRender.qml'));
+assert.ok(qmldir.includes('OmaThumbnail 1.0 OmaThumbnail.qml'));
+assert.ok(qmldir.includes('PreviewOma 1.0 PreviewOma.qml'));
+assert.ok(!qmldir.includes('OmaQueue'), 'OmaQueue.js must not be truncated into qmldir');
+JS
+
+# Negative overlay.mjs checks: anchor mismatch and missing UI file must exit 2; existing dest must exit 1.
+broken_ui="$tmp/broken-flea-ui"
+make_fake_flea_ui "$broken_ui"
+sed -i 's/isPdf/isDocument/' "$broken_ui/Preview.qml"
+rc=0
+"$node_bin" "$root/scripts/overlay.mjs" "$broken_ui" "$tmp/broken-out" "$root" 2>/dev/null || rc=$?
+[[ "$rc" -eq 2 ]]
+
+missing_file_ui="$tmp/missing-file-ui"
+make_fake_flea_ui "$missing_file_ui"
+rm -f "$missing_file_ui/PreviewColumn.qml"
+rc=0
+"$node_bin" "$root/scripts/overlay.mjs" "$missing_file_ui" "$tmp/missing-file-out" "$root" 2>/dev/null || rc=$?
+[[ "$rc" -eq 2 ]]
+
+rc=0
+"$node_bin" "$root/scripts/overlay.mjs" "$fake_ui" "$out_ui" "$root" 2>/dev/null || rc=$?
+[[ "$rc" -eq 1 ]]
+
+# native-driver.mjs happy path on 0444 Ipc.qml + negative checks.
+"$node_bin" "$root/tests/native-driver.mjs" "$out_ui/Ipc.qml"
+grep -Fq 'target: "omaVerification"' "$out_ui/Ipc.qml"
+grep -Fq 'function omaPreviewState()' "$out_ui/Ipc.qml"
+if "$node_bin" "$root/tests/native-driver.mjs" 2>/dev/null; then exit 1; fi
+printf 'Item {}\n' > "$tmp/bad-ipc.qml"
+if "$node_bin" "$root/tests/native-driver.mjs" "$tmp/bad-ipc.qml" 2>/dev/null; then exit 1; fi
+echo 'overlay.mjs and native-driver.mjs tests passed.'
+
+echo '=== 4. project-fonts.mjs tests ==='
+pf_dir="$tmp/project-fonts"
+mkdir -p "$pf_dir/sub"
+printf 'FAKEFONTBYTES' > "$pf_dir/test.ttf"
+cat > "$pf_dir/in.oma" <<EOF
+{"version":12,"doc":{"layers":[{"font":"$pf_dir/test.ttf"},{"font":"omatype:existing"},{"font":"$pf_dir/sub"}]}}
+EOF
+"$node_bin" "$root/tests/project-fonts.mjs" "$pf_dir/in.oma" "$pf_dir/out.oma" >/dev/null
+grep -Fq '"omatype:' "$pf_dir/out.oma"
+grep -Fq '"omatype:existing"' "$pf_dir/out.oma"
+[[ $(find "$pf_dir/.omabrand/fonts" -name '*.ttf' | wc -l) -eq 1 ]]
+
+# Refuse same path & hard-link overwrite.
+if "$node_bin" "$root/tests/project-fonts.mjs" "$pf_dir/in.oma" "$pf_dir/in.oma" 2>/dev/null; then exit 1; fi
+ln "$pf_dir/in.oma" "$pf_dir/hard.oma"
+if "$node_bin" "$root/tests/project-fonts.mjs" "$pf_dir/in.oma" "$pf_dir/hard.oma" 2>/dev/null; then exit 1; fi
+
+# Zero valid fonts (dir only) -> fails without creating .omabrand/fonts or output.
+mkdir -p "$pf_dir/nofonts"
+printf '{"doc":{"font":"%s"}}\n' "$pf_dir/sub" > "$pf_dir/nofonts/in.oma"
+if "$node_bin" "$root/tests/project-fonts.mjs" "$pf_dir/nofonts/in.oma" "$pf_dir/nofonts/out.oma" 2>/dev/null; then exit 1; fi
+[[ ! -e "$pf_dir/nofonts/.omabrand" && ! -e "$pf_dir/nofonts/out.oma" ]]
+
+# Malformed JSON & missing args.
+printf '{broken' > "$pf_dir/bad.oma"
+if "$node_bin" "$root/tests/project-fonts.mjs" "$pf_dir/bad.oma" "$pf_dir/bad-out.oma" 2>/dev/null; then exit 1; fi
+if "$node_bin" "$root/tests/project-fonts.mjs" 2>/dev/null; then exit 1; fi
+echo 'project-fonts.mjs tests passed.'
+
+echo '=== 5. flea-toggle fd-9 release, non-blocking flock, Hyprland fallback & FLEA_BIN ==='
+ft_dir="$tmp/flea-toggle"
+mkdir -p "$ft_dir/home/.local/bin" "$ft_dir/bin" "$ft_dir/runtime"
+chmod 700 "$ft_dir/runtime"
+
+cat > "$ft_dir/home/.local/bin/flea" <<'EOF'
+#!/usr/bin/env bash
+if [[ -e /proc/$$/fd/9 ]]; then
+  echo "LEAKED_FD_9" > "$TEST_FT_DIR/fd9-status"
+else
+  echo "CLOSED_FD_9" > "$TEST_FT_DIR/fd9-status"
+fi
+printf '%s\n' "$$" > "$TEST_FT_DIR/flea.pid"
+printf '%s\n' "$*" > "$TEST_FT_DIR/flea.args"
+sleep 30
+EOF
+chmod 0755 "$ft_dir/home/.local/bin/flea"
+
+cat > "$ft_dir/bin/hyprctl" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$TEST_FT_DIR/hyprctl.log"
+if [[ "$1" == "-j" && "$2" == "activewindow" ]]; then
+  cat "$TEST_FT_DIR/active.json"
+  exit 0
+fi
+if [[ "$1" == "-j" && "$2" == "clients" ]]; then
+  cat "$TEST_FT_DIR/clients.json"
+  exit 0
+fi
+if [[ "$1" == "eval" && "${TEST_HYPR_FAIL_EVAL:-0}" == "1" ]]; then
+  exit 1
+fi
+exit 0
+EOF
+chmod 0755 "$ft_dir/bin/hyprctl"
+
+printf '{}' > "$ft_dir/active.json"
+printf '[]' > "$ft_dir/clients.json"
+(
+  unset FLEA_BIN FLEA_UI FLEA_SYSTEM_BIN FLEA_PACKAGE_UI OMA_PREVIEW_BIN WAYLAND_DISPLAY DISPLAY
+  export HOME="$ft_dir/home" XDG_DATA_HOME="$ft_dir/data" XDG_RUNTIME_DIR="$ft_dir/runtime" TEST_FT_DIR="$ft_dir"
+  export PATH="$ft_dir/bin:$PATH"
+  "$root/scripts/flea-toggle" /tmp/folder
+)
+for _ in {1..50}; do
+  [[ -s "$ft_dir/flea.pid" && -s "$ft_dir/fd9-status" && -s "$ft_dir/flea.args" ]] && break
+  sleep 0.05
+done
+flea_stub_pid=$(<"$ft_dir/flea.pid")
+bg_pids+=("$flea_stub_pid")
+kill -0 "$flea_stub_pid"
+[[ $(<"$ft_dir/fd9-status") == "CLOSED_FD_9" ]]
+[[ $(<"$ft_dir/flea.args") == "--gui /tmp/folder" ]]
+flock -n "$ft_dir/runtime/flea-toggle.lock" true
+
+# Non-blocking flock contention must exit 0 immediately without invoking hyprctl.
+: > "$ft_dir/hyprctl.log"
+(
+  exec 8>"$ft_dir/runtime/flea-toggle.lock"
+  flock 8
+  unset FLEA_BIN FLEA_UI FLEA_SYSTEM_BIN FLEA_PACKAGE_UI OMA_PREVIEW_BIN WAYLAND_DISPLAY DISPLAY
+  export HOME="$ft_dir/home" XDG_DATA_HOME="$ft_dir/data" XDG_RUNTIME_DIR="$ft_dir/runtime" TEST_FT_DIR="$ft_dir"
+  export PATH="$ft_dir/bin:$PATH"
+  "$root/scripts/flea-toggle"
+)
+[[ ! -s "$ft_dir/hyprctl.log" ]]
+
+# Missing dependency (hyprctl absent on restricted PATH) exits non-zero with clear stderr message.
+mkdir -p "$ft_dir/empty-bin"
+ln -sf "$(command -v jq)" "$ft_dir/empty-bin/jq"
+ln -sf "$(command -v flock)" "$ft_dir/empty-bin/flock"
+if (
+  unset FLEA_BIN FLEA_UI FLEA_SYSTEM_BIN FLEA_PACKAGE_UI OMA_PREVIEW_BIN WAYLAND_DISPLAY DISPLAY
+  export HOME="$ft_dir/home" XDG_DATA_HOME="$ft_dir/data" XDG_RUNTIME_DIR="$ft_dir/runtime" TEST_FT_DIR="$ft_dir"
+  export PATH="$ft_dir/empty-bin"
+  /usr/bin/bash "$root/scripts/flea-toggle"
+) 2>"$ft_dir/missing-dep.err"; then exit 1; fi
+grep -Fq "missing required tool 'hyprctl'" "$ft_dir/missing-dep.err"
+
+# Focus & close branches + classic Hyprland dispatch fallback when eval fails.
+printf '{"address":"0xabc"}' > "$ft_dir/active.json"
+printf '[{"class":"com.thisisgm.flea","address":"0x123"}]' > "$ft_dir/clients.json"
+(
+  unset FLEA_BIN FLEA_UI FLEA_SYSTEM_BIN FLEA_PACKAGE_UI OMA_PREVIEW_BIN WAYLAND_DISPLAY DISPLAY
+  export HOME="$ft_dir/home" XDG_DATA_HOME="$ft_dir/data" XDG_RUNTIME_DIR="$ft_dir/runtime" TEST_FT_DIR="$ft_dir" TEST_HYPR_FAIL_EVAL=1
+  export PATH="$ft_dir/bin:$PATH"
+  "$root/scripts/flea-toggle"
+)
+grep -Fq 'dispatch focuswindow address:0x123' "$ft_dir/hyprctl.log"
+
+printf '{"address":"0x123"}' > "$ft_dir/active.json"
+(
+  unset FLEA_BIN FLEA_UI FLEA_SYSTEM_BIN FLEA_PACKAGE_UI OMA_PREVIEW_BIN WAYLAND_DISPLAY DISPLAY
+  export HOME="$ft_dir/home" XDG_DATA_HOME="$ft_dir/data" XDG_RUNTIME_DIR="$ft_dir/runtime" TEST_FT_DIR="$ft_dir" TEST_HYPR_FAIL_EVAL=1
+  export PATH="$ft_dir/bin:$PATH"
+  "$root/scripts/flea-toggle"
+)
+grep -Fq 'dispatch closewindow address:0x123' "$ft_dir/hyprctl.log"
+
+# Explicit FLEA_BIN takes priority over ~/.local/bin/flea.
+cat > "$ft_dir/custom-flea" <<'EOF'
+#!/usr/bin/env bash
+echo "CUSTOM_FLEA_BIN" > "$TEST_FT_DIR/custom.hit"
+EOF
+chmod 0755 "$ft_dir/custom-flea"
+printf '{}' > "$ft_dir/active.json"
+printf '[]' > "$ft_dir/clients.json"
+(
+  unset FLEA_UI FLEA_SYSTEM_BIN FLEA_PACKAGE_UI OMA_PREVIEW_BIN WAYLAND_DISPLAY DISPLAY
+  export HOME="$ft_dir/home" XDG_DATA_HOME="$ft_dir/data" XDG_RUNTIME_DIR="$ft_dir/runtime" TEST_FT_DIR="$ft_dir"
+  export FLEA_BIN="$ft_dir/custom-flea"
+  export PATH="$ft_dir/bin:$PATH"
+  "$root/scripts/flea-toggle"
+)
+for _ in {1..50}; do [[ -s "$ft_dir/custom.hit" ]] && break; sleep 0.05; done
+[[ $(<"$ft_dir/custom.hit") == "CUSTOM_FLEA_BIN" ]]
+echo 'flea-toggle tests passed.'
+
+echo '=== 6. Sandboxed install.sh, refresh.sh, scripts/flea, and uninstall.sh lifecycle ==='
+sb="$tmp/sandbox"
+mkdir -p "$sb/home" "$sb/data" "$sb/config" "$sb/cache" "$sb/shims" "$sb/sys"
+printf '#!/usr/bin/env bash\nprintf "FLEA_UI=%%s\\n" "${FLEA_UI:-}" > "$TEST_SB/flea-exec.out"\n' > "$sb/sys/flea"
+chmod 0755 "$sb/sys/flea"
+printf '#!/usr/bin/env bash\necho fake-renderer\n' > "$sb/sys/oma-preview"
+chmod 0755 "$sb/sys/oma-preview"
+
+for shim in sudo systemctl dbus-update-activation-environment update-desktop-database update-mime-database ffmpeg; do
+  cat > "$sb/shims/$shim" <<EOF
+#!/usr/bin/env bash
+printf '%s %s\n' "$shim" "\$*" >> "\$TEST_SB/calls.log"
+if [[ "$shim" == "systemctl" || "$shim" == "dbus-update-activation-environment" ]]; then
+  exit "\${TEST_BUS_EXIT:-0}"
+fi
+exit 0
+EOF
+  chmod 0755 "$sb/shims/$shim"
+done
+
+run_sb() {
+  (
+    unset FLEA_BIN FLEA_UI OMA_PREVIEW_BIN WAYLAND_DISPLAY DISPLAY
+    export HOME="$sb/home" XDG_DATA_HOME="$sb/data" XDG_CONFIG_HOME="$sb/config" XDG_CACHE_HOME="$sb/cache"
+    export FLEA_SYSTEM_BIN="$sb/sys/flea" FLEA_PACKAGE_UI="$fake_ui" TEST_SB="$sb"
+    export PATH="$sb/shims:$PATH"
+    "$@"
+  )
+}
+
+# 6pre. Early overlay dry-run against broken Flea UI exits 2 before creating $state or calling sudo.
+: > "$sb/calls.log"
+rc=0
+(
+  unset FLEA_BIN FLEA_UI OMA_PREVIEW_BIN WAYLAND_DISPLAY DISPLAY
+  export HOME="$sb/home" XDG_DATA_HOME="$sb/data" XDG_CONFIG_HOME="$sb/config" XDG_CACHE_HOME="$sb/cache"
+  export FLEA_SYSTEM_BIN="$sb/sys/flea" FLEA_PACKAGE_UI="$broken_ui" TEST_SB="$sb"
+  export PATH="$sb/shims:$PATH"
+  "$root/scripts/install.sh" --prebuilt-bin "$sb/sys/oma-preview" >/dev/null 2>&1
+) || rc=$?
+[[ "$rc" -eq 2 ]]
+[[ ! -e "$sb/data/flea-omadesign" ]]
+[[ ! -s "$sb/calls.log" ]]
+
+# 6a. Fresh install with missing $data/applications succeeds, installs managed ~/.local/bin/flea.
+run_sb "$root/scripts/install.sh" --prebuilt-bin "$sb/sys/oma-preview" >/dev/null 2>&1
+grep -Fqx '# Managed by flea-omadesign' "$sb/home/.local/bin/flea"
+grep -Fq "FLEA_BIN=\"$sb/home/.local/bin/flea\"" "$sb/config/environment.d/90-flea-omadesign.conf"
+grep -Fq 'Exec=/usr/bin/env RAYON_NUM_THREADS=2 MALLOC_ARENA_MAX=2 /usr/local/bin/oma-preview' "$sb/data/thumbnailers/omadesign.thumbnailer"
+[[ ! -e "$sb/data/flea-omadesign/plugin/scripts/install.sh" ]]
+[[ -f "$sb/data/flea-omadesign/ui/boot/shell.qml" ]]
+
+# 6b. Running managed ~/.local/bin/flea exports FLEA_UI on hit; repeat refresh keeps same stage; plugin edit triggers rebuild.
+stage_before=$(readlink "$sb/data/flea-omadesign/ui")
+stamp_before=$(<"$sb/data/flea-omadesign/ui.stamp")
+run_sb "$sb/home/.local/bin/flea"
+grep -Fq "FLEA_UI=$sb/data/flea-omadesign/ui" "$sb/flea-exec.out"
+[[ "$(readlink "$sb/data/flea-omadesign/ui")" == "$stage_before" ]]
+printf '\n// touch\n' >> "$sb/data/flea-omadesign/plugin/ui/PreviewOma.qml"
+run_sb "$sb/data/flea-omadesign/plugin/scripts/refresh.sh"
+[[ "$(readlink "$sb/data/flea-omadesign/ui")" != "$stage_before" ]]
+[[ "$(<"$sb/data/flea-omadesign/ui.stamp")" != "$stamp_before" ]]
+
+# 6c. Breaking Flea UI triggers exit 2 from refresh.sh and scripts/flea unsets inherited FLEA_UI & clears session env.
+rc=0
+(
+  unset FLEA_BIN FLEA_UI OMA_PREVIEW_BIN WAYLAND_DISPLAY DISPLAY
+  export HOME="$sb/home" XDG_DATA_HOME="$sb/data" XDG_CONFIG_HOME="$sb/config" XDG_CACHE_HOME="$sb/cache"
+  export FLEA_SYSTEM_BIN="$sb/sys/flea" FLEA_PACKAGE_UI="$broken_ui" TEST_SB="$sb"
+  export PATH="$sb/shims:$PATH"
+  "$sb/data/flea-omadesign/plugin/scripts/refresh.sh" 2>/dev/null
+) || rc=$?
+[[ "$rc" -eq 2 ]]
+
+: > "$sb/calls.log"
+(
+  unset FLEA_BIN OMA_PREVIEW_BIN WAYLAND_DISPLAY DISPLAY
+  export FLEA_UI="$sb/data/flea-omadesign/ui"
+  export HOME="$sb/home" XDG_DATA_HOME="$sb/data" XDG_CONFIG_HOME="$sb/config" XDG_CACHE_HOME="$sb/cache"
+  export FLEA_SYSTEM_BIN="$sb/sys/flea" FLEA_PACKAGE_UI="$broken_ui" TEST_SB="$sb"
+  export PATH="$sb/shims:$PATH"
+  "$sb/home/.local/bin/flea" 2>/dev/null
+)
+grep -Fxq 'FLEA_UI=' "$sb/flea-exec.out"
+grep -Fqx 'dbus-update-activation-environment FLEA_UI=' "$sb/calls.log"
+grep -Fqx 'systemctl --user unset-environment FLEA_UI' "$sb/calls.log"
+
+# 6d. Re-install cleans stale plugin artifacts; uninstall --keep-cache rejects bad flags (exit 2).
+touch "$sb/data/flea-omadesign/plugin/stale-file"
+run_sb "$root/scripts/install.sh" --prebuilt-bin "$sb/sys/oma-preview" >/dev/null 2>&1
+[[ ! -e "$sb/data/flea-omadesign/plugin/stale-file" ]]
+
+rc=0
+run_sb "$root/scripts/uninstall.sh" --keepcache 2>/dev/null || rc=$?
+[[ "$rc" -eq 2 ]]
+
+# 6e. Flat cache cleanup preserves unmanaged files while removing cached renders/manifests.
+mkdir -p "$sb/cache/flea-omadesign"
+touch "$sb/cache/flea-omadesign/abc.png" "$sb/cache/flea-omadesign/abc.json" "$sb/cache/flea-omadesign/keep-me.txt"
+: > "$sb/calls.log"
+run_sb "$root/scripts/uninstall.sh" >/dev/null 2>&1
+[[ ! -e "$sb/home/.local/bin/flea" ]]
+[[ ! -e "$sb/cache/flea-omadesign/abc.png" && ! -e "$sb/cache/flea-omadesign/abc.json" ]]
+[[ -f "$sb/cache/flea-omadesign/keep-me.txt" ]]
+# Verify dbus-update-activation-environment (without --systemd) ran strictly BEFORE systemctl unset-environment.
+dbus_line=$(grep -n '^dbus-update-activation-environment FLEA_UI= FLEA_BIN=$' "$sb/calls.log" | head -n 1 | cut -d: -f1)
+sys_line=$(grep -n '^systemctl --user unset-environment FLEA_UI FLEA_BIN$' "$sb/calls.log" | head -n 1 | cut -d: -f1)
+[[ -n "$dbus_line" && -n "$sys_line" && "$dbus_line" -lt "$sys_line" ]]
+
+# 6f. Unmanaged user ~/.local/bin/flea is preserved across install & uninstall, and FLEA_BIN fallback launcher works.
+mkdir -p "$sb/home/.local/bin"
+printf '#!/usr/bin/env bash\necho custom-user-flea\n' > "$sb/home/.local/bin/flea"
+chmod 0755 "$sb/home/.local/bin/flea"
+TEST_BUS_EXIT=1 run_sb "$root/scripts/install.sh" --prebuilt-bin "$sb/sys/oma-preview" >/dev/null 2>&1
+grep -Fq 'custom-user-flea' "$sb/home/.local/bin/flea"
+grep -Fq "FLEA_BIN=\"$sb/data/flea-omadesign/plugin/scripts/flea\"" "$sb/config/environment.d/90-flea-omadesign.conf"
+run_sb "$sb/data/flea-omadesign/plugin/scripts/flea"
+grep -Fq "FLEA_UI=$sb/data/flea-omadesign/ui" "$sb/flea-exec.out"
+
+# 6g. --keep-cache preserves cache files, and headless uninstall succeeds even when bus exits 1.
+touch "$sb/cache/flea-omadesign/keep.png"
+TEST_BUS_EXIT=1 run_sb "$root/scripts/uninstall.sh" --keep-cache >/dev/null 2>&1
+grep -Fq 'custom-user-flea' "$sb/home/.local/bin/flea"
+[[ -f "$sb/cache/flea-omadesign/keep.png" ]]
+
+# 6h. Legacy dad5b2d ~/.local/bin/flea (SHA-256 1df13acb...) is recognized as managed and cleaned on uninstall.
+cat > "$sb/home/.local/bin/flea" <<'LEGACY'
+#!/usr/bin/env bash
+set -euo pipefail
+plugin="${XDG_DATA_HOME:-$HOME/.local/share}/flea-omadesign/plugin"
+if "$plugin/scripts/refresh.sh"; then
+  export FLEA_UI="${XDG_DATA_HOME:-$HOME/.local/share}/flea-omadesign/ui"
+else
+  echo 'flea-omadesign: the installed Flea UI changed; opening the packaged UI until the adapter is updated.' >&2
+  unset FLEA_UI
+fi
+exec /usr/bin/flea "$@"
+LEGACY
+chmod 0755 "$sb/home/.local/bin/flea"
+run_sb "$root/scripts/uninstall.sh" >/dev/null 2>&1
+[[ ! -e "$sb/home/.local/bin/flea" ]]
+echo 'install.sh, refresh.sh, scripts/flea, and uninstall.sh lifecycle tests passed.'
+
+echo '=== 7. portal.c strict compile & mock D-Bus test suite ==='
+if command -v cc >/dev/null 2>&1 && pkg-config --exists gio-2.0; then
+  portal_bin="$tmp/portal"
+  # shellcheck disable=SC2046
+  cc -Wall -Wextra -Werror "$root/tests/portal.c" $(pkg-config --cflags --libs gio-2.0) -o "$portal_bin"
+
+  # Bad args -> exit 2.
+  rc=0; "$portal_bin" 2>/dev/null || rc=$?; [[ "$rc" -eq 2 ]]
+  rc=0; "$portal_bin" a b c 2>/dev/null || rc=$?; [[ "$rc" -eq 2 ]]
+
+  if command -v dbus-run-session >/dev/null 2>&1 && python3 -c 'import gi; from gi.repository import Gio, GLib' 2>/dev/null; then
+    dbus-run-session -- python3 - "$portal_bin" <<'PY'
+import os, subprocess, sys, threading
+import gi
+gi.require_version('Gio', '2.0')
+from gi.repository import Gio, GLib
+
+portal_bin = sys.argv[1]
+
+IFACE_XML = """
+<node>
+  <interface name="org.freedesktop.portal.FileChooser">
+    <method name="OpenFile">
+      <arg type="s" name="parent_window" direction="in"/>
+      <arg type="s" name="title" direction="in"/>
+      <arg type="a{sv}" name="options" direction="in"/>
+      <arg type="o" name="handle" direction="out"/>
+    </method>
+  </interface>
+</node>
+"""
+
+mode = {"current": "race"}
+
+def sanitize(sender):
+    return sender.lstrip(":").replace(".", "_")
+
+def on_method_call(conn, sender, obj_path, iface, method, params, invocation):
+    _, _, opts = params.unpack()
+    token = opts["handle_token"]
+    expected = f"/org/freedesktop/portal/desktop/request/{sanitize(sender)}/{token}"
+    m = mode["current"]
+
+    def emit(path, code, uris):
+        res = {"uris": GLib.Variant("as", uris)} if uris is not None else {}
+        conn.emit_signal(
+            sender, path, "org.freedesktop.portal.Request", "Response",
+            GLib.Variant("(ua{sv})", (code, res))
+        )
+
+    if m == "race":
+        # Emit Response BEFORE returning OpenFile handle (proves subscribe-before-call).
+        emit(expected, 0, ["file:///tmp/Motion%20%26%20logo.oma"])
+        invocation.return_value(GLib.Variant("(o)", (expected,)))
+    elif m == "fallback":
+        alt = f"/org/freedesktop/portal/desktop/request/alt/{token}"
+        invocation.return_value(GLib.Variant("(o)", (alt,)))
+        GLib.timeout_add(50, lambda: (emit(alt, 0, ["file:///tmp/chosen.oma"]), False)[1])
+    elif m == "empty":
+        invocation.return_value(GLib.Variant("(o)", (expected,)))
+        GLib.timeout_add(20, lambda: (emit(expected, 0, []), False)[1])
+    elif m == "cancel":
+        invocation.return_value(GLib.Variant("(o)", (expected,)))
+        GLib.timeout_add(20, lambda: (emit(expected, 1, []), False)[1])
+    elif m == "error":
+        invocation.return_value(GLib.Variant("(o)", (expected,)))
+        GLib.timeout_add(20, lambda: (emit(expected, 2, []), False)[1])
+    elif m == "timeout":
+        invocation.return_value(GLib.Variant("(o)", (expected,)))
+
+loop = GLib.MainLoop()
+ready = threading.Event()
+node = Gio.DBusNodeInfo.new_for_xml(IFACE_XML)
+
+def on_name_acquired(conn, _name):
+    conn.register_object("/org/freedesktop/portal/desktop", node.interfaces[0], on_method_call, None, None)
+    ready.set()
+
+owner_id = Gio.bus_own_name(
+    Gio.BusType.SESSION, "org.freedesktop.portal.Desktop",
+    Gio.BusNameOwnerFlags.NONE, None, on_name_acquired, None
+)
+
+failures = []
+
+def run_cases():
+    try:
+        assert ready.wait(5), "mock portal failed to acquire D-Bus name"
+        # 1a. Early signal race + 2-arg happy path (no expected filter)
+        mode["current"] = "race"
+        assert subprocess.run([portal_bin, "/tmp"], check=False).returncode == 0
+        # 1b. Early signal race + exact URI match
+        assert subprocess.run([portal_bin, "/tmp", "file:///tmp/Motion%20%26%20logo.oma"], check=False).returncode == 0
+        # 2. Early signal race + URI mismatch -> non-zero
+        assert subprocess.run([portal_bin, "/tmp", "file:///tmp/other.oma"], check=False).returncode != 0
+        # 3. Fallback different request path + suffix match
+        mode["current"] = "fallback"
+        assert subprocess.run([portal_bin, "/tmp", "chosen.oma"], check=False).returncode == 0
+        # 4. Response 0 with empty uris -> non-zero
+        mode["current"] = "empty"
+        assert subprocess.run([portal_bin, "/tmp"], check=False).returncode != 0
+        # 5. Cancel (code 1) -> non-zero
+        mode["current"] = "cancel"
+        assert subprocess.run([portal_bin, "/tmp"], check=False).returncode != 0
+        # 6. Error (code 2) -> non-zero
+        mode["current"] = "error"
+        assert subprocess.run([portal_bin, "/tmp"], check=False).returncode != 0
+        # 7. Timeout (1s) -> non-zero
+        mode["current"] = "timeout"
+        env = dict(os.environ, PORTAL_TIMEOUT_SECONDS="1")
+        assert subprocess.run([portal_bin, "/tmp"], env=env, check=False).returncode != 0
+    except BaseException as exc:
+        failures.append(exc)
+    finally:
+        GLib.idle_add(loop.quit)
+
+t = threading.Thread(target=run_cases, daemon=True)
+t.start()
+loop.run()
+t.join()
+Gio.bus_unown_name(owner_id)
+if failures:
+    raise failures[0]
+print("portal.c mock D-Bus tests passed.")
+PY
+  fi
+fi
+
+echo 'All offline checks passed.'

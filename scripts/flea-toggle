@@ -1,14 +1,81 @@
 #!/usr/bin/env bash
 set -euo pipefail
-exec 9>"${XDG_RUNTIME_DIR:?}/flea-toggle.lock"
-flock 9
+
+if [[ -z "${HOME:-}" || "$HOME" != /* || "$HOME" == "/" || "$HOME" == *$'\n'* ]]; then
+  echo 'flea-toggle: HOME must be a valid absolute path.' >&2
+  exit 1
+fi
+
+for tool in hyprctl jq flock; do
+  if ! command -v "$tool" >/dev/null 2>&1; then
+    echo "flea-toggle: missing required tool '$tool'." >&2
+    exit 1
+  fi
+done
+
+runtime_dir="${XDG_RUNTIME_DIR:-}"
+if [[ -z "$runtime_dir" || "$runtime_dir" != /* || ! -d "$runtime_dir" || ! -O "$runtime_dir" ]]; then
+  echo 'flea-toggle: requires a valid user-owned XDG_RUNTIME_DIR (run inside a Hyprland session).' >&2
+  exit 1
+fi
+lock_file="${runtime_dir%/}/flea-toggle.lock"
+if [[ -L "$lock_file" ]]; then
+  echo "flea-toggle: refusing symlinked lock file $lock_file." >&2
+  exit 1
+fi
+
+exec 9>"$lock_file"
+flock -n 9 || exit 0
+
+valid_xdg_dir() {
+  local val="$1" fallback="$2"
+  if [[ -n "$val" && "$val" == /* && "$val" != "/" && "$val" != *$'\n'* ]]; then
+    printf '%s' "${val%/}"
+  else
+    printf '%s' "$fallback"
+  fi
+}
+
+resolve_flea_bin() {
+  if [[ -n "${FLEA_BIN:-}" && "$FLEA_BIN" == /* && "$FLEA_BIN" != *$'\n'* && -x "$FLEA_BIN" ]]; then
+    printf '%s' "$FLEA_BIN"
+    return 0
+  fi
+  local data
+  data=$(valid_xdg_dir "${XDG_DATA_HOME:-}" "${HOME%/}/.local/share")
+  local candidate
+  for candidate in \
+    "${HOME%/}/.local/bin/flea" \
+    "$data/flea-omadesign/plugin/scripts/flea" \
+    /usr/bin/flea; do
+    if [[ -x "$candidate" ]]; then
+      printf '%s' "$candidate"
+      return 0
+    fi
+  done
+  command -v flea 2>/dev/null
+}
+
 active=$(hyprctl -j activewindow | jq -r '.address // ""')
 windows=$(hyprctl -j clients | jq -c '[.[] | select(.class == "com.thisisgm.flea")]')
 address=$(jq -r --arg active "$active" 'map(select(.address == $active))[0].address // .[0].address // empty' <<< "$windows")
+
 if [[ -z "$address" ]]; then
-  flea --gui "$@" >/dev/null 2>&1 &
-elif [[ "$address" == "$active" ]]; then
-  hyprctl eval "hl.dispatch(hl.dsp.window.close({ window = \"address:$address\" }))" >/dev/null
+  if ! flea_bin=$(resolve_flea_bin) || [[ -z "$flea_bin" ]]; then
+    echo 'flea-toggle: Flea executable not found.' >&2
+    exit 1
+  fi
+  "$flea_bin" --gui "$@" 9>&- </dev/null >/dev/null 2>&1 &
 else
-  hyprctl eval "hl.dispatch(hl.dsp.focus({ window = \"address:$address\" }))" >/dev/null
+  if [[ ! "$address" =~ ^0x[0-9a-fA-F]+$ ]]; then
+    echo "flea-toggle: unexpected Hyprland window address '$address'." >&2
+    exit 1
+  fi
+  if [[ "$address" == "$active" ]]; then
+    hyprctl eval "hl.dispatch(hl.dsp.window.close({ window = \"address:$address\" }))" >/dev/null 2>&1 \
+      || hyprctl dispatch closewindow "address:$address" >/dev/null
+  else
+    hyprctl eval "hl.dispatch(hl.dsp.focus({ window = \"address:$address\" }))" >/dev/null 2>&1 \
+      || hyprctl dispatch focuswindow "address:$address" >/dev/null
+  fi
 fi

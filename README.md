@@ -4,7 +4,7 @@ See the artwork before opening the studio. Native `.oma` thumbnails in list, gri
 
 The renderer uses Omadesign 0.6.3's compositor and project loader. Raster layers, vectors, effects, installed fonts, and archived `.omabrand/fonts` stay faithful to the native document. Originals stay editable and untouched.
 
-![Motion Quick Look](docs/motion-quicklook.png)
+![Flea Quick Look overlay displaying the animated Motion cloud.oma artwork above a paused 0:01 / 0:02 transport scrubber](docs/motion-quicklook.png)
 
 ## Install
 
@@ -15,47 +15,68 @@ cd flea-omadesign
 ./scripts/install.sh
 ```
 
-Source builds need the current Rust toolchain and Omadesign's native build dependencies. The adapter needs Node.js; motion previews need ffmpeg. Flea supplies Quickshell and its desktop integrations. The installer builds a headless renderer, installs it in `/usr/local/bin`, registers the MIME type and thumbnail provider, and installs the adapter in your user data directory. Restart existing Flea windows after installation.
+Requirements:
 
-All source downloads, compiler files, and temporary build files stay inside this checkout. `scripts/build.sh` pins the Omadesign v0.6.3 source commit and builds with its locked dependencies.
+- **Core install & runtime**: Flea (`/usr/bin/flea`), Rust toolchain (`cargo`) + Omadesign native build dependencies, `git`, `sudo`, Node.js (for the Flea UI adapter), `ffmpeg` with `libx264` (required by the installer and motion previews), `util-linux` (`prlimit`, `flock`), `coreutils` (`env`), and `shared-mime-info` (`update-mime-database`). Flea supplies Quickshell and its desktop integrations.
+- **Optional Hyprland toggle (`scripts/flea-toggle`)**: `hyprctl`, `jq`, and `flock`.
+- **Optional test suites**: `tests/offline.sh` uses `bash`, `node`, and optionally `xmllint`, Qt 6 `qmllint`, `cc`/`gio-2.0`, `dbus-run-session`, and Python `gi`. `tests/render.sh` additionally needs `jq`, `ffprobe`, and ImageMagick (`identify`). `tests/native.sh` needs a live Flea/Hyprland desktop with `qs`, `hyprctl`, `jq`, and `grim`.
+
+`scripts/install.sh` verifies Flea UI compatibility before starting the first Rust release build, builds the headless renderer from pinned Omadesign v0.6.3 (`5f3958b3b088ec8168ec6b5e77aa97d7e19be7ef`) with locked dependencies, installs `/usr/local/bin/oma-preview`, registers the MIME type and thumbnail provider, and installs the adapter in your user data directory. If you already maintain a custom `~/.local/bin/flea`, the installer preserves it untouched and points `FLEA_BIN` in `environment.d` at the plugin's launcher instead. Ensure `~/.local/bin` precedes `/usr/bin` in `PATH` when using the managed launcher, and restart any open Flea windows after installation.
+
+All source downloads, compiler files, and temporary build files stay inside this checkout (`.build/` and `artifacts/`).
 
 ## Use
 
-- Browse `.oma` files in any view to see thumbnails.
-- Select a file in columns to see its static preview or motion poster. Play starts the animation.
-- Press Space for Quick Look. Motion starts automatically and follows the document's loop setting.
-- Use the transport to pause or seek. Space or Escape closes Quick Look.
+- Browse `.oma` files in list, grid, columns, or file dialogs to see thumbnails.
+- Select a file in columns to see its static preview or paused motion preview. Play starts the animation.
+- Press Space for Quick Look. Static previews appear immediately after rendering; motion previews start automatically and follow the document's loop setting (unless your desktop's reduced-motion accessibility preference is enabled, in which case Quick Look opens paused and does not loop infinitely).
+- Use the transport bar to pause or seek. Space or Escape closes Quick Look.
 - Open the file normally to edit it in Omadesign.
+- Optional Hyprland shortcut toggle: bind `scripts/flea-toggle` to open, focus, or close Flea.
 
-The thumbnail uses one-third of the motion timeline as its poster. Static previews retain transparency; motion previews show transparent areas over a checkerboard. Previews are silent.
+The thumbnail uses one-third of the motion timeline as its poster. Static previews retain transparency; motion previews show transparent areas over a balanced mid-tone neutral checkerboard. Previews are silent. First-time renders show `"Rendering design…"` and are cached for subsequent views.
 
 ## Flea integration
 
-Tested with Flea **0.3.7-2** on native **aarch64 Omarchy**. Flea currently exposes a `FLEA_UI` override rather than a general Quick Look plugin API. This extension builds a user-owned copy of the installed UI and applies a small adapter. Packaged Flea files stay under package management.
+Tested with Flea **0.3.7-2** on native **aarch64 Omarchy**. Flea currently exposes a `FLEA_UI` override rather than a general Quick Look plugin API. This extension builds a user-owned copy of the installed UI and applies a small adapter while packaged Flea files remain untouched under package management.
 
-The launcher refreshes that copy after Flea upgrades. If an expected interface changed, it reports the mismatch and opens Flea's packaged UI until the adapter is updated. D-Bus and next-login launches use the same launcher and UI.
+The launcher refreshes that copy automatically after Flea or adapter upgrades. If an upstream Flea upgrade changes an expected UI anchor, `refresh.sh` exits with code 2, reports the mismatch (and sends a one-time desktop notification if `notify-send` is available), and opens Flea's packaged UI until the adapter is updated. D-Bus and next-login launches use the same launcher and UI via `~/.config/environment.d/90-flea-omadesign.conf`.
 
-Flea's normal thumbnail jail cannot read project font folders. Its `.oma` rows therefore use the extension's viewport-scoped renderer. A standard freedesktop `.thumbnailer` is also installed for other file managers.
+Flea's normal thumbnail jail cannot read project font folders. Its `.oma` rows therefore use the extension's viewport-scoped, concurrency-limited renderer (`2` thumbnail jobs, `1` preview job). A standard freedesktop `.thumbnailer` is also installed for other file managers.
 
-Rendered files live in a private `~/.cache/flea-omadesign` directory. Cache identities include source contents, output size, renderer version, and font dependencies, so saving artwork or replacing a font refreshes the preview. Duplicate thumbnail jobs serialize, and motion encodes one frame at a time.
+Rendered files live in a private `0700` `~/.cache/flea-omadesign` directory. Cache identities include the renderer and Omadesign versions, canonical source contents, output size, and validated font dependencies, so saving artwork or replacing a font refreshes the preview. Duplicate render jobs serialize per mode, and motion streams raw RGB24 frames one at a time into `ffmpeg`.
 
-Limits: 256-pixel thumbnails, 1280-pixel previews, at most 30 fps, ten-minute motion timelines, 128 MiB source documents, 32768-pixel canvas sides, and a 512 MiB render cache. Larger or unreadable input reports an error. Output dimensions preserve the source proportions; motion duration differs by at most one frame.
+Limits:
+
+- Thumbnails up to 256 px, Quick Look/column previews up to 1280 px, canvas sides up to 32768 px, source `.oma` documents up to 128 MiB, motion timelines up to 10 minutes at 1–30 fps, and a 512 MiB LRU render cache.
+- Inside Flea, renders run under `prlimit` (`4 GiB` virtual address space, `30s` thumbnail / `180s` preview CPU limit, `64 MiB` thumbnail / `520 MiB` preview file-size limit) with bounded `rayon`/`ffmpeg` threads.
+- Archived `.omabrand/fonts` follow Omadesign v0.6.3 limits (non-symlinked `.ttf`/`.otf`, max depth 8, up to 256 fonts, 16 MiB per font, 64 MiB total, rejected inside world-writable directories). Installed system fonts referenced by `.oma` files must live inside standard system/user font directories (up to 64 MiB per unique font, 256 MiB total).
+- Larger, malformed, or unreadable inputs report a plain error without modifying the source document. Output dimensions preserve source proportions; motion duration stays within one frame.
 
 ## Verification
 
-[Native verification and screenshots](docs/verification.md) cover real list/grid/column thumbnails, static Quick Look, motion playback, pause, seek, close, archived project fonts, content-based cache refresh, native editor opening, folder defaults, and portal file dialogs. These are local native desktop checks; no hosted Rust build is involved.
+[Native verification and screenshots](docs/verification.md) cover real list/grid/column thumbnails, static Quick Look, motion playback, pause, seek, close, archived project fonts, content-based cache refresh, native editor opening, folder defaults, and portal file dialogs.
 
 ```sh
+./tests/offline.sh
 ./tests/render.sh /path/to/static.oma /path/to/motion.oma
 ./tests/native.sh /path/to/three-fixtures
 ```
 
-The native fixture folder contains three documents sorted as two motion files followed by one static file. The second motion fixture has a two-second timeline. The native test driver exists only in the generated test UI; the installed adapter exposes read-only diagnostic methods.
+`tests/offline.sh` runs self-contained syntax, XML, Qt 6 `qmllint`, queue scheduler, overlay, script lifecycle, and mock D-Bus portal checks without requiring Flea or a Rust build. Additional helpers live at `tests/project-fonts.mjs` (archives installed text-layer fonts into `.omabrand/fonts`) and `tests/portal.c` (GLib desktop portal `OpenFile` verification client). The native fixture folder contains three documents sorted as two motion files followed by one static file (the second motion fixture has a two-second timeline). The installed adapter adds no custom IPC methods; the verification driver exists only in the generated test UI.
+
+## Troubleshooting
+
+- **Previews do not appear after install**: Restart all running Flea windows (or log out and back in if installed over SSH/headless session so `~/.config/environment.d/90-flea-omadesign.conf` loads). Verify `xdg-mime query filetype /path/to/file.oma` prints `application/x-omadesign`.
+- **Flea opened without `.oma` previews after a Flea update**: Run `~/.local/share/flea-omadesign/plugin/scripts/refresh.sh --force` to inspect the exact UI mismatch or missing tool error.
+- **Motion previews fail**: Confirm `ffmpeg -encoders | grep libx264` is available and check `oma-preview preview --input /path/to/file.oma` in a terminal for the JSON error message.
+- **Stale or corrupt cache**: Clear `~/.cache/flea-omadesign` safely; thumbnails and previews regenerate on demand.
 
 ## Remove
 
 ```sh
-./scripts/uninstall.sh
+./scripts/uninstall.sh            # removes adapter, system binary/MIME rules, and render cache
+./scripts/uninstall.sh --keep-cache
 ```
 
-This removes the Omadesign extension. Flea remains the default file manager.
+This prompts for `sudo` only when `/usr/local/bin/oma-preview` or `/usr/share/mime/packages/flea-omadesign.xml` is present, removes the Omadesign extension and flat cached renders (unless `--keep-cache` is passed), preserves any unmanaged user-local `~/.local/bin/flea`, and leaves Flea as the default file manager. Restart any open Flea windows afterward.

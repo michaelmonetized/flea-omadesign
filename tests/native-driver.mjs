@@ -1,7 +1,18 @@
 import fs from 'node:fs';
+import path from 'node:path';
+
 const file = process.argv[2];
-let text = fs.readFileSync(file, 'utf8');
-text = text.replace('    property var fleaWindow: null', `
+if (!file) {
+  throw new Error('Pass the target Ipc.qml file path.');
+}
+
+const anchor = '    property var fleaWindow: null';
+const text = fs.readFileSync(file, 'utf8');
+if (!text.includes(anchor)) {
+  throw new Error('Flea changed Ipc.qml; update the test driver.');
+}
+
+const injected = `
     property IpcHandler verification: IpcHandler {
         target: "omaVerification"
         function look(index: int): bool {
@@ -16,6 +27,34 @@ text = text.replace('    property var fleaWindow: null', `
         function pause(): bool { root.pane.preview.togglePlay(); return true }
         function seek(ms: int): bool { root.pane.preview.seekTo(ms); return true }
         function pick(index: int): bool { root.pane.cursorIndex = index; return true }
+        function omaPreviewState(): string {
+            var item = root.pane.preview.surfaceItem()
+            return JSON.stringify(item && item.renderedFile !== undefined
+                ? {file: item.renderedFile, status: item.status, position: item.position, duration: item.duration, frame: item.currentFrame}
+                : {})
+        }
+        function omaColumnState(): string {
+            var column = root.pane.previewColumnItem
+            var item = column && column.omaPreview
+            return JSON.stringify(item ? {file: item.renderedFile, status: item.status, position: item.position, duration: item.duration} : {})
+        }
+        function omaThumbnailFile(index: int): string {
+            var item = root.pane.visibleItemFor(index)
+            return item && item.omaThumb !== undefined ? item.omaThumb : ""
+        }
+        function omaThumbnailState(index: int): string {
+            var item = root.pane.visibleItemFor(index)
+            return JSON.stringify(item ? {path: item.omaPath, file: item.omaThumb, visible: item.visible, name: item.row ? item.row.n : ""} : {})
+        }
     }
-    property var fleaWindow: null`);
-fs.writeFileSync(file, text);
+${anchor}`;
+
+const updated = text.replace(anchor, () => injected);
+const tmp = path.join(path.dirname(file), `.${path.basename(file)}.${process.pid}.tmp`);
+try {
+  fs.writeFileSync(tmp, updated, { mode: 0o644 });
+  fs.renameSync(tmp, file);
+} catch (err) {
+  try { fs.unlinkSync(tmp); } catch {}
+  throw err;
+}
