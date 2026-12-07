@@ -92,7 +92,28 @@ require_cmd() {
   fi
 }
 
-require_file "$flea_system_bin" 'Flea is not installed; install flea-bin first'
+is_gpui_flea() {
+  local bin="$1" dir candidate real_bin real_dir
+  dir=$(dirname -- "$bin")
+  candidate="${dir%/}/flea-gui"
+  if [[ -f "$candidate" && -x "$candidate" ]]; then
+    return 0
+  fi
+  if real_bin=$(realpath -- "$bin" 2>/dev/null) && [[ -n "$real_bin" ]]; then
+    real_dir=$(dirname -- "$real_bin")
+    candidate="${real_dir%/}/flea-gui"
+    if [[ -f "$candidate" && -x "$candidate" ]]; then
+      return 0
+    fi
+  fi
+  return 1
+}
+
+require_file "$flea_system_bin" 'Flea is not installed; this QML adapter currently requires Flea 0.3.x'
+if is_gpui_flea "$flea_system_bin"; then
+  echo 'flea-omadesign install: Flea 0.4+ uses the GPUI frontend (flea-gui) and removed FLEA_UI QML overlays; this adapter currently supports QML-era Flea 0.3.x (tested on 0.3.7-2).' >&2
+  exit 2
+fi
 require_file "$flea_package_ui/Preview.qml" 'Packaged Flea UI files are missing'
 require_file /usr/bin/prlimit 'util-linux (/usr/bin/prlimit) is required'
 require_file /usr/bin/env 'coreutils (/usr/bin/env) is required'

@@ -6,9 +6,19 @@ if (!file) {
   throw new Error('Pass the target Ipc.qml file path.');
 }
 
+function countOccurrences(text, needle) {
+  let count = 0;
+  let pos = 0;
+  while ((pos = text.indexOf(needle, pos)) !== -1) {
+    count++;
+    pos += needle.length;
+  }
+  return count;
+}
+
 const anchor = '    property var fleaWindow: null';
 const text = fs.readFileSync(file, 'utf8');
-if (!text.includes(anchor)) {
+if (countOccurrences(text, anchor) !== 1) {
   throw new Error('Flea changed Ipc.qml; update the test driver.');
 }
 

@@ -333,6 +333,12 @@ const prev = fs.readFileSync(path.join(dir, 'Preview.qml'), 'utf8');
 assert.ok(prev.includes('imageLoader.item.renderedFile !== undefined'));
 assert.ok(prev.includes('typeof imageLoader.item.togglePlay === "function"'));
 
+// Directory guard (!row.d) prevents folders named *.oma from invoking oma-preview.
+for (const f of ['List.qml', 'GridArea.qml', 'ColumnPane.qml', 'PickerList.qml']) {
+  const txt = fs.readFileSync(path.join(dir, f), 'utf8');
+  assert.ok(txt.includes('row && !row.d'), `${f} must skip directory rows in omaPath`);
+}
+
 // OmaQueue.js copied cleanly outside qmldir .qml loop.
 assert.ok(fs.existsSync(path.join(dir, 'OmaQueue.js')));
 const qmldir = fs.readFileSync(path.join(dir, 'qmldir'), 'utf8');
@@ -357,17 +363,57 @@ rc=0
 "$node_bin" "$root/scripts/overlay.mjs" "$missing_file_ui" "$tmp/missing-file-out" "$root" 2>/dev/null || rc=$?
 [[ "$rc" -eq 2 ]]
 
+missing_js_dir_ui="$tmp/missing-js-dir-ui"
+make_fake_flea_ui "$missing_js_dir_ui"
+rm -rf "$missing_js_dir_ui/js"
+rc=0
+"$node_bin" "$root/scripts/overlay.mjs" "$missing_js_dir_ui" "$tmp/missing-js-dir-out" "$root" 2>/dev/null || rc=$?
+[[ "$rc" -eq 2 ]]
+
+# Symlink-escape checks inside copied UI must fail with exit 1 without touching external targets.
+escape_sentinel="$tmp/outside-sentinel.txt"
+printf 'UNTOUCHED\n' > "$escape_sentinel"
+symlink_file_ui="$tmp/symlink-file-ui"
+make_fake_flea_ui "$symlink_file_ui"
+rm -f "$symlink_file_ui/Preview.qml"
+ln -s "$escape_sentinel" "$symlink_file_ui/Preview.qml"
+rc=0
+"$node_bin" "$root/scripts/overlay.mjs" "$symlink_file_ui" "$tmp/symlink-file-out" "$root" 2>/dev/null || rc=$?
+[[ "$rc" -eq 1 ]]
+[[ "$(<"$escape_sentinel")" == "UNTOUCHED" ]]
+
+outside_js="$tmp/outside-js"
+mkdir -p "$outside_js"
+cp "$fake_ui/js/"* "$outside_js/"
+symlink_dir_ui="$tmp/symlink-dir-ui"
+make_fake_flea_ui "$symlink_dir_ui"
+rm -rf "$symlink_dir_ui/js"
+ln -s "$outside_js" "$symlink_dir_ui/js"
+rc=0
+"$node_bin" "$root/scripts/overlay.mjs" "$symlink_dir_ui" "$tmp/symlink-dir-out" "$root" 2>/dev/null || rc=$?
+[[ "$rc" -eq 1 ]]
+
+symlink_asset_ui="$tmp/symlink-asset-ui"
+make_fake_flea_ui "$symlink_asset_ui"
+ln -s "$escape_sentinel" "$symlink_asset_ui/OmaQueue.js"
+rc=0
+"$node_bin" "$root/scripts/overlay.mjs" "$symlink_asset_ui" "$tmp/symlink-asset-out" "$root" 2>/dev/null || rc=$?
+[[ "$rc" -eq 1 ]]
+[[ "$(<"$escape_sentinel")" == "UNTOUCHED" ]]
+
 rc=0
 "$node_bin" "$root/scripts/overlay.mjs" "$fake_ui" "$out_ui" "$root" 2>/dev/null || rc=$?
 [[ "$rc" -eq 1 ]]
 
-# native-driver.mjs happy path on 0444 Ipc.qml + negative checks.
+# native-driver.mjs happy path on 0444 Ipc.qml + negative checks (missing & duplicate anchor).
 "$node_bin" "$root/tests/native-driver.mjs" "$out_ui/Ipc.qml"
 grep -Fq 'target: "omaVerification"' "$out_ui/Ipc.qml"
 grep -Fq 'function omaPreviewState()' "$out_ui/Ipc.qml"
 if "$node_bin" "$root/tests/native-driver.mjs" 2>/dev/null; then exit 1; fi
 printf 'Item {}\n' > "$tmp/bad-ipc.qml"
 if "$node_bin" "$root/tests/native-driver.mjs" "$tmp/bad-ipc.qml" 2>/dev/null; then exit 1; fi
+printf 'Item {\n    property var fleaWindow: null\n    property var fleaWindow: null\n}\n' > "$tmp/dup-ipc.qml"
+if "$node_bin" "$root/tests/native-driver.mjs" "$tmp/dup-ipc.qml" 2>/dev/null; then exit 1; fi
 echo 'overlay.mjs and native-driver.mjs tests passed.'
 
 echo '=== 4. project-fonts.mjs tests ==='
@@ -658,6 +704,76 @@ LEGACY
 chmod 0755 "$sb/home/.local/bin/flea"
 run_sb "$root/scripts/uninstall.sh" >/dev/null 2>&1
 [[ ! -e "$sb/home/.local/bin/flea" ]]
+
+# 6i. GPUI Flea 0.4+ (flea-gui sibling, direct or via symlink) exits 2 cleanly in install.sh/refresh.sh
+#     and triggers clean fallback in scripts/flea even with cached ui.stamp or absent FLEA_PACKAGE_UI.
+#     A directory named flea-gui must not false-positive.
+mkdir -p "$sb/gpui-dir" "$sb/gpui-real" "$sb/gpui-link"
+cp "$sb/sys/flea" "$sb/gpui-dir/flea"
+mkdir -p "$sb/gpui-dir/flea-gui"
+(
+  unset FLEA_BIN FLEA_UI OMA_PREVIEW_BIN WAYLAND_DISPLAY DISPLAY
+  export HOME="$sb/home" XDG_DATA_HOME="$sb/data" XDG_CONFIG_HOME="$sb/config" XDG_CACHE_HOME="$sb/cache"
+  export FLEA_SYSTEM_BIN="$sb/gpui-dir/flea" FLEA_PACKAGE_UI="$fake_ui" TEST_SB="$sb"
+  export PATH="$sb/shims:$PATH"
+  "$root/scripts/install.sh" --prebuilt-bin "$sb/sys/oma-preview" >/dev/null 2>&1
+)
+[[ -f "$sb/data/flea-omadesign/ui/boot/shell.qml" ]]
+run_sb "$root/scripts/uninstall.sh" >/dev/null 2>&1
+
+cp "$sb/sys/flea" "$sb/gpui-real/flea"
+printf '#!/usr/bin/env bash\nexit 0\n' > "$sb/gpui-real/flea-gui"
+chmod 0755 "$sb/gpui-real/flea-gui"
+ln -s "$sb/gpui-real/flea" "$sb/gpui-link/flea"
+
+for gpui_bin in "$sb/gpui-real/flea" "$sb/gpui-link/flea"; do
+  : > "$sb/calls.log"
+  rc=0
+  (
+    unset FLEA_BIN FLEA_UI OMA_PREVIEW_BIN WAYLAND_DISPLAY DISPLAY
+    export HOME="$sb/home" XDG_DATA_HOME="$sb/data" XDG_CONFIG_HOME="$sb/config" XDG_CACHE_HOME="$sb/cache"
+    export FLEA_SYSTEM_BIN="$gpui_bin" FLEA_PACKAGE_UI="$tmp/nonexistent-ui" TEST_SB="$sb"
+    export PATH="$sb/shims:$PATH"
+    "$root/scripts/install.sh" --prebuilt-bin "$sb/sys/oma-preview" >"$sb/gpui-install.out" 2>"$sb/gpui-install.err"
+  ) || rc=$?
+  [[ "$rc" -eq 2 ]]
+  grep -Fq 'GPUI' "$sb/gpui-install.err"
+  [[ ! -e "$sb/data/flea-omadesign" ]]
+  [[ ! -s "$sb/calls.log" ]]
+done
+
+# Simulate 0.3.x install followed by an in-place upgrade to GPUI 0.4+ (flea-gui appears beside flea
+# while ui.stamp is still cached, and even after FLEA_PACKAGE_UI disappears).
+run_sb "$root/scripts/install.sh" --prebuilt-bin "$sb/sys/oma-preview" >/dev/null 2>&1
+[[ -f "$sb/data/flea-omadesign/ui.stamp" ]]
+printf '#!/usr/bin/env bash\nexit 0\n' > "$sb/sys/flea-gui"
+chmod 0755 "$sb/sys/flea-gui"
+rc=0
+(
+  unset FLEA_BIN FLEA_UI OMA_PREVIEW_BIN WAYLAND_DISPLAY DISPLAY
+  export HOME="$sb/home" XDG_DATA_HOME="$sb/data" XDG_CONFIG_HOME="$sb/config" XDG_CACHE_HOME="$sb/cache"
+  export FLEA_SYSTEM_BIN="$sb/sys/flea" FLEA_PACKAGE_UI="$tmp/nonexistent-ui" TEST_SB="$sb"
+  export PATH="$sb/shims:$PATH"
+  "$sb/data/flea-omadesign/plugin/scripts/refresh.sh" 2>"$sb/gpui-refresh.err"
+) || rc=$?
+[[ "$rc" -eq 2 ]]
+grep -Fq 'GPUI' "$sb/gpui-refresh.err"
+
+: > "$sb/calls.log"
+: > "$sb/flea-exec.out"
+(
+  unset FLEA_BIN OMA_PREVIEW_BIN WAYLAND_DISPLAY DISPLAY
+  export FLEA_UI="$sb/data/flea-omadesign/ui"
+  export HOME="$sb/home" XDG_DATA_HOME="$sb/data" XDG_CONFIG_HOME="$sb/config" XDG_CACHE_HOME="$sb/cache"
+  export FLEA_SYSTEM_BIN="$sb/sys/flea" FLEA_PACKAGE_UI="$tmp/nonexistent-ui" TEST_SB="$sb"
+  export PATH="$sb/shims:$PATH"
+  "$sb/home/.local/bin/flea" 2>/dev/null
+)
+grep -Fxq 'FLEA_UI=' "$sb/flea-exec.out"
+grep -Fqx 'dbus-update-activation-environment FLEA_UI=' "$sb/calls.log"
+grep -Fqx 'systemctl --user unset-environment FLEA_UI' "$sb/calls.log"
+rm -f "$sb/sys/flea-gui"
+run_sb "$root/scripts/uninstall.sh" >/dev/null 2>&1
 echo 'install.sh, refresh.sh, scripts/flea, and uninstall.sh lifecycle tests passed.'
 
 echo '=== 7. portal.c strict compile & mock D-Bus test suite ==='

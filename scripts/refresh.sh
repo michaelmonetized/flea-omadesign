@@ -47,6 +47,29 @@ if [[ ! -e "$flea_system_bin" ]]; then
   echo "flea-omadesign refresh: Flea binary not found at $flea_system_bin." >&2
   exit 1
 fi
+
+is_gpui_flea() {
+  local bin="$1" dir candidate real_bin real_dir
+  dir=$(dirname -- "$bin")
+  candidate="${dir%/}/flea-gui"
+  if [[ -f "$candidate" && -x "$candidate" ]]; then
+    return 0
+  fi
+  if real_bin=$(realpath -- "$bin" 2>/dev/null) && [[ -n "$real_bin" ]]; then
+    real_dir=$(dirname -- "$real_bin")
+    candidate="${real_dir%/}/flea-gui"
+    if [[ -f "$candidate" && -x "$candidate" ]]; then
+      return 0
+    fi
+  fi
+  return 1
+}
+
+if is_gpui_flea "$flea_system_bin"; then
+  echo 'flea-omadesign refresh: Flea 0.4+ (GPUI / flea-gui) replaced the QML/Quickshell frontend (FLEA_UI); this adapter currently supports QML-era Flea 0.3.x.' >&2
+  exit 2
+fi
+
 if [[ ! -d "$flea_package_ui" ]]; then
   echo "flea-omadesign refresh: Flea UI directory not found at $flea_package_ui." >&2
   exit 1

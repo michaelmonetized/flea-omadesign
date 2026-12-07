@@ -36,7 +36,46 @@ function countOccurrences(text, needle) {
   return count;
 }
 
-function readRequiredUiFile(target, file) {
+function assertSafeDestTarget(destRootReal, target, relLabel, { requireExisting = false, missingAsMismatch = false } = {}) {
+  const parent = path.dirname(target);
+  let realParent;
+  try {
+    realParent = fs.realpathSync(parent);
+  } catch (err) {
+    if (err.code === 'ENOENT' && missingAsMismatch) {
+      throw new AdapterMismatchError(`Flea changed UI layout: missing ${relLabel}.`);
+    }
+    throw err;
+  }
+  if (!isInsideOrEqual(destRootReal, realParent)) {
+    throw new Error(`Refusing target outside destination directory: ${relLabel}`);
+  }
+  let stat;
+  try {
+    stat = fs.lstatSync(target);
+  } catch (err) {
+    if (err.code === 'ENOENT') {
+      if (requireExisting) {
+        if (missingAsMismatch) {
+          throw new AdapterMismatchError(`Flea changed UI layout: missing ${relLabel}.`);
+        }
+        throw new Error(`Missing target file: ${relLabel}`);
+      }
+      return;
+    }
+    throw err;
+  }
+  if (stat.isSymbolicLink() || !stat.isFile()) {
+    throw new Error(`Refusing symlinked or non-regular target file: ${relLabel}`);
+  }
+  const realTarget = fs.realpathSync(target);
+  if (!isInsideOrEqual(destRootReal, realTarget)) {
+    throw new Error(`Refusing target outside destination directory: ${relLabel}`);
+  }
+}
+
+function readRequiredUiFile(destRootReal, target, file) {
+  assertSafeDestTarget(destRootReal, target, file, { requireExisting: true, missingAsMismatch: true });
   try {
     return fs.readFileSync(target, 'utf8');
   } catch (err) {
@@ -47,9 +86,9 @@ function readRequiredUiFile(target, file) {
   }
 }
 
-function patchFile(destination, file, edits) {
+function patchFile(destRootReal, destination, file, edits) {
   const target = path.join(destination, file);
-  let text = readRequiredUiFile(target, file);
+  let text = readRequiredUiFile(destRootReal, target, file);
   for (const edit of edits) {
     const count = countOccurrences(text, edit.before);
     if (edit.all) {
@@ -64,6 +103,7 @@ function patchFile(destination, file, edits) {
       text = text.replace(edit.before, () => edit.after);
     }
   }
+  assertSafeDestTarget(destRootReal, target, file, { requireExisting: true, missingAsMismatch: true });
   writeAtomic(target, text);
 }
 
@@ -100,21 +140,22 @@ try {
   }
 
   fs.cpSync(source, destination, { recursive: true, verbatimSymlinks: true });
+  const destRootReal = fs.realpathSync(destination);
 
-  patchFile(destination, 'js/Kinds.js', [{
+  patchFile(destRootReal, destination, 'js/Kinds.js', [{
     before: 'function quickLookKind(icon, name) {',
     after: 'function quickLookKind(icon, name) {\n    if (/\\.oma$/i.test(name)) return IMAGE'
   }]);
-  patchFile(destination, 'js/Facts.js', [{
+  patchFile(destRootReal, destination, 'js/Facts.js', [{
     before: '    if (kindName === UNKNOWN_KIND) {',
     after: '    if (row && /\\.oma$/i.test(row.n)) return IMAGE\n    if (kindName === UNKNOWN_KIND) {'
   }]);
-  patchFile(destination, 'js/Thumbs.js', [{
+  patchFile(destRootReal, destination, 'js/Thumbs.js', [{
     before: 'function allowed(row, mode) {',
     after: 'function allowed(row, mode) {\n    if (row && /\\.oma$/i.test(row.n)) return false'
   }]);
 
-  patchFile(destination, 'Preview.qml', [
+  patchFile(destRootReal, destination, 'Preview.qml', [
     {
       before: 'imageLoader.source = root.isImage ? "PreviewImage.qml" : ""',
       after: 'imageLoader.source = root.isImage ? (/\\.oma$/i.test(root.path) ? "PreviewOma.qml" : "PreviewImage.qml") : ""'
@@ -141,12 +182,12 @@ try {
     }
   ]);
 
-  patchFile(destination, 'js/Focus.js', [{
+  patchFile(destRootReal, destination, 'js/Focus.js', [{
     before: 'root.preview.isMedia',
     after: '(root.preview.isMedia || root.preview.isOmaMotion)',
     all: true
   }]);
-  patchFile(destination, 'js/PreviewKeys.js', [{
+  patchFile(destRootReal, destination, 'js/PreviewKeys.js', [{
     before: 'root.preview.isMedia',
     after: '(root.preview.isMedia || root.preview.isOmaMotion)',
     all: true
@@ -154,7 +195,7 @@ try {
 
   for (const file of ['Row.qml', 'GridTile.qml', 'ColumnRow.qml']) {
     const target = path.join(destination, file);
-    const original = readRequiredUiFile(target, file);
+    const original = readRequiredUiFile(destRootReal, target, file);
     if (!/\broot\.thumb\b/.test(original)) {
       throw new AdapterMismatchError(`Flea changed ${file}'s thumbnail reference.`);
     }
@@ -177,25 +218,26 @@ try {
         }
     }`;
     text = text.replace(anchor, () => added);
+    assertSafeDestTarget(destRootReal, target, file, { requireExisting: true, missingAsMismatch: true });
     writeAtomic(target, text);
   }
 
   for (const file of ['List.qml', 'GridArea.qml']) {
-    patchFile(destination, file, [{
+    patchFile(destRootReal, destination, file, [{
       before: 'row: root.pane.rowFor(listingIndex)',
-      after: 'row: root.pane.rowFor(listingIndex)\n        omaPath: row ? root.pane.join(root.pane.path, row.n) : ""'
+      after: 'row: root.pane.rowFor(listingIndex)\n        omaPath: row && !row.d ? root.pane.join(root.pane.path, row.n) : ""'
     }]);
   }
-  patchFile(destination, 'ColumnPane.qml', [{
+  patchFile(destRootReal, destination, 'ColumnPane.qml', [{
     before: 'thumb: root.pane !== null && Thumbs.allowed(row, ViewState.thumbnailMode)',
-    after: 'omaPath: root.pane && row ? root.pane.join(root.pane.path, row.n) : ""\n            thumb: root.pane !== null && Thumbs.allowed(row, ViewState.thumbnailMode)'
+    after: 'omaPath: root.pane && row && !row.d ? root.pane.join(root.pane.path, row.n) : ""\n            thumb: root.pane !== null && Thumbs.allowed(row, ViewState.thumbnailMode)'
   }]);
-  patchFile(destination, 'PickerList.qml', [{
+  patchFile(destRootReal, destination, 'PickerList.qml', [{
     before: 'row: cell.shownRow',
-    after: 'row: cell.shownRow\n            omaPath: row && !root.picker.recent && root.picker.path ? (root.picker.path === "/" ? "/" : root.picker.path + "/") + row.n : ""'
+    after: 'row: cell.shownRow\n            omaPath: row && !row.d && !root.picker.recent && root.picker.path ? (root.picker.path === "/" ? "/" : root.picker.path + "/") + row.n : ""'
   }]);
 
-  patchFile(destination, 'PreviewColumn.qml', [
+  patchFile(destRootReal, destination, 'PreviewColumn.qml', [
     {
       before: '    readonly property bool wantsThumb:',
       after: '    readonly property bool oma: /\\.oma$/i.test(root.path)\n    readonly property bool wantsThumb: !root.oma &&'
@@ -233,24 +275,26 @@ try {
   ]);
 
   const qmldirPath = path.join(destination, 'qmldir');
-  if (!fs.existsSync(qmldirPath)) {
-    throw new AdapterMismatchError('Flea changed UI layout: missing qmldir.');
-  }
+  let qmldirText = readRequiredUiFile(destRootReal, qmldirPath, 'qmldir');
 
   // Copy JS library outside the .qml qmldir registration loop.
+  const queueTarget = path.join(destination, 'OmaQueue.js');
+  assertSafeDestTarget(destRootReal, queueTarget, 'OmaQueue.js');
   writeAtomic(
-    path.join(destination, 'OmaQueue.js'),
+    queueTarget,
     fs.readFileSync(path.join(plugin, 'ui', 'OmaQueue.js'))
   );
 
-  let qmldirText = fs.readFileSync(qmldirPath, 'utf8');
   for (const file of ['OmaRender.qml', 'OmaThumbnail.qml', 'PreviewOma.qml']) {
+    const assetTarget = path.join(destination, file);
+    assertSafeDestTarget(destRootReal, assetTarget, file);
     writeAtomic(
-      path.join(destination, file),
+      assetTarget,
       fs.readFileSync(path.join(plugin, 'ui', file))
     );
     qmldirText += `\n${file.slice(0, -4)} 1.0 ${file}\n`;
   }
+  assertSafeDestTarget(destRootReal, qmldirPath, 'qmldir', { requireExisting: true, missingAsMismatch: true });
   writeAtomic(qmldirPath, qmldirText);
 } catch (err) {
   console.error(`flea-omadesign overlay: ${err.message}`);
