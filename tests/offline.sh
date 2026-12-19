@@ -12,17 +12,35 @@ fi
 
 tmp=$(mktemp -d)
 bg_pids=()
+cleanup_done=0
 cleanup() {
+  local rc=$?
+  if (( cleanup_done == 1 )); then
+    return "$rc"
+  fi
+  cleanup_done=1
+  set +e
   for pid in "${bg_pids[@]:-}"; do
     [[ -n "$pid" ]] && kill "$pid" 2>/dev/null || true
   done
   rm -rf -- "$tmp"
+  return "$rc"
+}
+on_signal() {
+  local sig_rc="$1"
+  trap - INT TERM HUP
+  cleanup
+  exit "$sig_rc"
 }
 trap cleanup EXIT
+trap 'on_signal 130' INT
+trap 'on_signal 143' TERM
+trap 'on_signal 129' HUP
 
 echo '=== 1. Syntax, XML, and Qt 6 QML lint ==='
 for sh_file in \
   "$root/scripts/build.sh" \
+  "$root/scripts/ci-local.sh" \
   "$root/scripts/flea" \
   "$root/scripts/flea-toggle" \
   "$root/scripts/install.sh" \
@@ -31,7 +49,7 @@ for sh_file in \
   "$root/tests/native.sh" \
   "$root/tests/render.sh" \
   "$root/tests/offline.sh"; do
-  bash -n "$sh_file"
+  bash -n -- "$sh_file"
 done
 
 for js_file in \
@@ -903,5 +921,268 @@ print("portal.c mock D-Bus tests passed.")
 PY
   fi
 fi
+
+echo '=== 8. scripts/ci-local.sh & scripts/build.sh headless regression checks ==='
+ci_home="$tmp/ci-home"
+ci_repo="$ci_home/ci-repo"
+ci_shims="$tmp/ci-shims"
+mkdir -p "$ci_home/.cache" "$ci_repo/tests" "$ci_shims"
+
+# Capture real user tools before isolating HOME inside $tmp.
+real_gitleaks=""
+if command -v gitleaks >/dev/null 2>&1; then
+  real_gitleaks="$(command -v gitleaks)"
+elif [[ -n "${HOME:-}" && -x "${HOME}/.local/bin/gitleaks" ]]; then
+  real_gitleaks="${HOME}/.local/bin/gitleaks"
+fi
+
+real_rustfmt=""
+if command -v rustfmt >/dev/null 2>&1 && rustfmt --version >/dev/null 2>&1; then
+  real_rustfmt="$(command -v rustfmt)"
+elif [[ -n "${HOME:-}" && -x "${HOME}/.cargo/bin/rustfmt" ]] && "${HOME}/.cargo/bin/rustfmt" --version >/dev/null 2>&1; then
+  real_rustfmt="${HOME}/.cargo/bin/rustfmt"
+fi
+
+ci_test_path="$(dirname -- "$node_bin"):$PATH"
+if [[ -n "$real_rustfmt" ]]; then
+  ci_test_path="$(dirname -- "$real_rustfmt"):$ci_test_path"
+fi
+if [[ -n "$real_gitleaks" ]]; then
+  ci_test_path="$(dirname -- "$real_gitleaks"):$ci_test_path"
+else
+  # Standalone host without gitleaks: shim answers version and fails loudly (99) if a scan runs.
+  cat > "$ci_shims/gitleaks" <<'EOF'
+#!/usr/bin/env bash
+if [[ "${1:-}" == "version" ]]; then
+  echo "0.0.0-shim"
+  exit 0
+fi
+exit 99
+EOF
+  chmod 0755 "$ci_shims/gitleaks"
+  ci_test_path="$ci_shims:$ci_test_path"
+fi
+
+# Populate an isolated non-git fixture repo with a 2-line stub tests/offline.sh (zero recursion).
+cp -R -- "$root/scripts" "$ci_repo/scripts"
+cp -R -- "$root/ui" "$ci_repo/ui"
+cp -R -- "$root/renderer" "$ci_repo/renderer"
+cp -R -- "$root/packaging" "$ci_repo/packaging"
+cp -R -- "$root/docs" "$ci_repo/docs"
+cp -- "$root/README.md" "$root/LICENSE" "$root/.gitignore" "$ci_repo/"
+printf '#!/usr/bin/env bash\nexit 0\n' > "$ci_repo/tests/offline.sh"
+chmod 0755 "$ci_repo/tests/offline.sh"
+printf 'export const ok = true;\n' > "$ci_repo/tests/stub.mjs"
+
+run_ci_clean() {
+  (
+    unset TMPDIR TMP TEMP FLEET_CI_REPO_DIR FLEET_CI_STRICT FLEET_CI_SKIP_GITLEAKS \
+      FLEET_CI_TEMP_CLONE _FLEA_OMADESIGN_CI_ACTIVE_REPO \
+      GITLEAKS_CONFIG GITLEAKS_CONFIG_TOML
+    export HOME="$ci_home"
+    export PATH="$ci_test_path"
+    "$@"
+  )
+}
+
+# 8a. --help exits 0 (even with invalid FLEET_CI_STRICT) and documents usage & --strict.
+run_ci_clean bash -- "$root/scripts/ci-local.sh" --help >"$tmp/ci-help.out" 2>"$tmp/ci-help.err"
+grep -Fq 'Usage:' "$tmp/ci-help.out"
+grep -Fq -- '--strict' "$tmp/ci-help.out"
+run_ci_clean env FLEET_CI_STRICT=invalid bash -- "$root/scripts/ci-local.sh" --help >/dev/null 2>&1
+
+# 8b. Unknown option exits 2 with usage error.
+rc=0
+run_ci_clean bash -- "$root/scripts/ci-local.sh" --definitely-unknown-opt >"$tmp/ci-unk.out" 2>"$tmp/ci-unk.err" || rc=$?
+[[ "$rc" -eq 2 ]]
+grep -Fq 'Unknown option' "$tmp/ci-unk.err"
+
+# 8c. Invalid FLEET_CI_STRICT and FLEET_CI_SKIP_GITLEAKS=1 fail closed (exit 1).
+rc=0
+run_ci_clean env FLEET_CI_STRICT=invalid bash -- "$root/scripts/ci-local.sh" 2>"$tmp/ci-strict-bad.err" || rc=$?
+[[ "$rc" -eq 1 ]]
+grep -Fq 'FLEET_CI_STRICT' "$tmp/ci-strict-bad.err"
+
+rc=0
+run_ci_clean env FLEET_CI_SKIP_GITLEAKS=1 bash -- "$root/scripts/ci-local.sh" 2>"$tmp/ci-skip-gl.err" || rc=$?
+[[ "$rc" -eq 1 ]]
+grep -Fq 'FLEET_CI_SKIP_GITLEAKS' "$tmp/ci-skip-gl.err"
+
+# 8d. Missing gitleaks fails closed even with isolated empty HOME + allowlisted PATH.
+no_gl_home="$tmp/no-gl-home"
+no_gl_bin="$tmp/no-gl-bin"
+mkdir -p "$no_gl_home/.cache" "$no_gl_bin"
+ln -s "$node_bin" "$no_gl_bin/node"
+for tool in bash git jq flock python3 dirname basename mktemp mkdir rm find env sort chmod cat tr sed grep; do
+  tool_path="$(command -v "$tool" 2>/dev/null || true)"
+  if [[ -n "$tool_path" ]]; then
+    ln -s "$tool_path" "$no_gl_bin/$tool"
+  fi
+done
+rc=0
+(
+  unset TMPDIR TMP TEMP FLEET_CI_REPO_DIR FLEET_CI_STRICT FLEET_CI_SKIP_GITLEAKS \
+    FLEET_CI_TEMP_CLONE _FLEA_OMADESIGN_CI_ACTIVE_REPO \
+    GITLEAKS_CONFIG GITLEAKS_CONFIG_TOML
+  export HOME="$no_gl_home"
+  export PATH="$no_gl_bin"
+  export FLEET_CI_REPO_DIR="$ci_repo"
+  "$no_gl_bin/bash" -- "$ci_repo/scripts/ci-local.sh"
+) >"$tmp/ci-nogl.out" 2>"$tmp/ci-nogl.err" || rc=$?
+[[ "$rc" -eq 1 ]]
+grep -Fq 'Required tool not found on PATH: gitleaks' "$tmp/ci-nogl.err"
+
+# 8e. Injected root .gitleaksignore & nested docs/.gitleaks.toml fail closed.
+: > "$ci_repo/.gitleaksignore"
+rc=0
+run_ci_clean env FLEET_CI_REPO_DIR="$ci_repo" bash -- "$ci_repo/scripts/ci-local.sh" >"$tmp/ci-ig.out" 2>"$tmp/ci-ig.err" || rc=$?
+rm -f -- "$ci_repo/.gitleaksignore"
+[[ "$rc" -eq 1 ]]
+grep -Fq '.gitleaksignore' "$tmp/ci-ig.err"
+
+: > "$ci_repo/docs/.gitleaks.toml"
+rc=0
+run_ci_clean env FLEET_CI_REPO_DIR="$ci_repo" bash -- "$ci_repo/scripts/ci-local.sh" >"$tmp/ci-toml.out" 2>"$tmp/ci-toml.err" || rc=$?
+rm -f -- "$ci_repo/docs/.gitleaks.toml"
+[[ "$rc" -eq 1 ]]
+grep -Fq '.gitleaks.toml' "$tmp/ci-toml.err"
+
+# 8f. Escaping symlink inside docs/ and top-level .build symlink fail closed.
+ln -s /etc/hostname "$ci_repo/docs/escape.txt"
+rc=0
+run_ci_clean env FLEET_CI_REPO_DIR="$ci_repo" bash -- "$ci_repo/scripts/ci-local.sh" >"$tmp/ci-sym1.out" 2>"$tmp/ci-sym1.err" || rc=$?
+rm -f -- "$ci_repo/docs/escape.txt"
+[[ "$rc" -eq 1 ]]
+grep -Fq 'Symlinks are forbidden' "$tmp/ci-sym1.err"
+
+ln -s /tmp "$ci_repo/.build"
+rc=0
+run_ci_clean env FLEET_CI_REPO_DIR="$ci_repo" bash -- "$ci_repo/scripts/ci-local.sh" >"$tmp/ci-sym2.out" 2>"$tmp/ci-sym2.err" || rc=$?
+rm -f -- "$ci_repo/.build"
+[[ "$rc" -eq 1 ]]
+grep -Fq 'Symlinks are forbidden' "$tmp/ci-sym2.err"
+
+# 8g. Symlinked FLEET_CI_REPO_DIR (with and without trailing slash) fails closed.
+ln -s "$ci_repo" "$tmp/ci-repo-link"
+for bad_repo in "$tmp/ci-repo-link" "$tmp/ci-repo-link/"; do
+  rc=0
+  run_ci_clean env FLEET_CI_REPO_DIR="$bad_repo" bash -- "$ci_repo/scripts/ci-local.sh" 2>"$tmp/ci-repolink.err" || rc=$?
+  [[ "$rc" -eq 1 ]]
+  grep -Fq 'symlink' "$tmp/ci-repolink.err"
+done
+
+# 8h. Symlinked TMPDIR (direct, trailing slash, and ancestor symlink) & TMPDIR inside REPO_DIR fail closed.
+mkdir -p "$ci_home/real-tmp/sub"
+ln -s "$ci_home/real-tmp" "$ci_home/sym-tmp"
+for bad_tmp in "$ci_home/sym-tmp" "$ci_home/sym-tmp/" "$ci_home/sym-tmp/sub"; do
+  rc=0
+  run_ci_clean env FLEET_CI_REPO_DIR="$ci_repo" TMPDIR="$bad_tmp" bash -- "$ci_repo/scripts/ci-local.sh" 2>"$tmp/ci-badtmp.err" || rc=$?
+  [[ "$rc" -eq 1 ]]
+  grep -Fq 'symlink' "$tmp/ci-badtmp.err"
+done
+
+rc=0
+run_ci_clean env FLEET_CI_REPO_DIR="$ci_repo" TMPDIR="$ci_repo/docs" bash -- "$ci_repo/scripts/ci-local.sh" 2>"$tmp/ci-intmp.err" || rc=$?
+[[ "$rc" -eq 1 ]]
+grep -Fq 'Refusing TMPDIR inside repository directory' "$tmp/ci-intmp.err"
+
+# 8i. End-to-end clean pass + runtime-assembled synthetic secret rejection when real gitleaks is installed.
+if [[ -n "$real_gitleaks" ]]; then
+  run_ci_clean env FLEET_CI_REPO_DIR="$ci_repo" bash -- "$ci_repo/scripts/ci-local.sh" >"$tmp/ci-clean.out" 2>"$tmp/ci-clean.err"
+  grep -Fq '[ci-local] ALL STAGES PASSED' "$tmp/ci-clean.out"
+
+  p1="ghp"; p2="a1B2c3D4e5F6"; p3="g7H8i9J0k1L2"; p4="m3N4o5P6q7R8"
+  printf 'synthetic_test_token=%s_%s%s%s\n' "$p1" "$p2" "$p3" "$p4" > "$ci_repo/docs/synthetic-leak.txt"
+  rc=0
+  run_ci_clean env FLEET_CI_REPO_DIR="$ci_repo" bash -- "$ci_repo/scripts/ci-local.sh" >"$tmp/ci-leak.out" 2>"$tmp/ci-leak.err" || rc=$?
+  rm -f -- "$ci_repo/docs/synthetic-leak.txt"
+  [[ "$rc" -ne 0 ]]
+fi
+
+# 8j. scripts/build.sh static pin/guard sanity + isolated runtime preflight checks (zero network/Cargo).
+grep -Fqx 'OMADESIGN_REPO="https://github.com/HurleyUS/omadesign.git"' "$root/scripts/build.sh"
+grep -Fqx 'OMADESIGN_TAG="v0.6.3"' "$root/scripts/build.sh"
+grep -Fqx 'OMADESIGN_COMMIT="5f3958b3b088ec8168ec6b5e77aa97d7e19be7ef"' "$root/scripts/build.sh"
+grep -Fqx 'CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}"' "$root/scripts/build.sh"
+grep -Fq "trap cleanup EXIT" "$root/scripts/build.sh"
+grep -Fq "trap 'on_signal 130' INT" "$root/scripts/build.sh"
+grep -Fq "trap 'on_signal 143' TERM" "$root/scripts/build.sh"
+grep -Fq "trap 'on_signal 129' HUP" "$root/scripts/build.sh"
+
+build_repo="$tmp/build-check"
+build_stubs="$tmp/build-stubs"
+mkdir -p "$build_repo/scripts" "$build_stubs"
+cp -- "$root/scripts/build.sh" "$build_repo/scripts/build.sh"
+chmod 0755 "$build_repo/scripts/build.sh"
+cp -R -- "$root/renderer" "$build_repo/renderer"
+for stub in git cargo; do
+  printf '#!/usr/bin/env bash\nexit 99\n' > "$build_stubs/$stub"
+  chmod 0755 "$build_stubs/$stub"
+done
+
+run_build_clean() {
+  (
+    unset CARGO_BUILD_JOBS CARGO_HOME CARGO_TARGET_DIR TMPDIR TMP TEMP
+    export PATH="$build_stubs:$PATH"
+    "$@"
+  )
+}
+
+for bad_jobs in 0 abc -1; do
+  rc=0
+  run_build_clean env CARGO_BUILD_JOBS="$bad_jobs" bash -- "$build_repo/scripts/build.sh" 2>"$tmp/build-jobs.err" || rc=$?
+  [[ "$rc" -eq 1 ]]
+  grep -Fq 'CARGO_BUILD_JOBS' "$tmp/build-jobs.err"
+done
+
+mkdir -p "$tmp/build-outside"
+
+ln -s "$tmp/build-outside" "$build_repo/.build"
+rc=0
+run_build_clean bash -- "$build_repo/scripts/build.sh" 2>"$tmp/build-sym1.err" || rc=$?
+rm -rf -- "$build_repo/.build" "$build_repo/artifacts"
+[[ "$rc" -eq 1 ]]
+grep -Fq 'refusing symlinked path' "$tmp/build-sym1.err"
+
+ln -s "$tmp/build-outside" "$build_repo/artifacts"
+rc=0
+run_build_clean bash -- "$build_repo/scripts/build.sh" 2>"$tmp/build-sym2.err" || rc=$?
+rm -rf -- "$build_repo/.build" "$build_repo/artifacts"
+[[ "$rc" -eq 1 ]]
+grep -Fq 'refusing symlinked path' "$tmp/build-sym2.err"
+
+mkdir -p "$build_repo/artifacts"
+ln -s "$tmp/build-outside" "$build_repo/artifacts/tmp"
+rc=0
+run_build_clean bash -- "$build_repo/scripts/build.sh" 2>"$tmp/build-sym3.err" || rc=$?
+rm -rf -- "$build_repo/.build" "$build_repo/artifacts"
+[[ "$rc" -eq 1 ]]
+grep -Fq 'refusing symlinked path' "$tmp/build-sym3.err"
+
+mkdir -p "$build_repo/.build"
+ln -s "$tmp/build-outside" "$build_repo/.build/omadesign"
+rc=0
+run_build_clean bash -- "$build_repo/scripts/build.sh" 2>"$tmp/build-sym4.err" || rc=$?
+rm -rf -- "$build_repo/.build" "$build_repo/artifacts"
+[[ "$rc" -eq 1 ]]
+grep -Fq 'refusing symlinked path' "$tmp/build-sym4.err"
+
+mkdir -p "$build_repo/.build"
+ln -s "$tmp/build-outside" "$build_repo/.build/target"
+rc=0
+run_build_clean bash -- "$build_repo/scripts/build.sh" 2>"$tmp/build-sym5.err" || rc=$?
+rm -rf -- "$build_repo/.build" "$build_repo/artifacts"
+[[ "$rc" -eq 1 ]]
+grep -Fq 'refusing symlinked path' "$tmp/build-sym5.err"
+
+mkdir -p "$build_repo/.build"
+: > "$build_repo/.build/cargo-home"
+rc=0
+run_build_clean bash -- "$build_repo/scripts/build.sh" 2>"$tmp/build-ch.err" || rc=$?
+rm -rf -- "$build_repo/.build" "$build_repo/artifacts"
+[[ "$rc" -eq 1 ]]
+grep -Fq 'refusing non-directory path' "$tmp/build-ch.err"
+
+echo 'ci-local.sh and build.sh regression checks passed.'
 
 echo 'All offline checks passed.'

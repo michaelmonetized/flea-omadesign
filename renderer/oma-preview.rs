@@ -334,7 +334,10 @@ fn ensure_distinct_output(
             Ok(true)
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(format!("Could not inspect output {}: {e}", output.display())),
+        Err(e) => Err(format!(
+            "Could not inspect output {}: {e}",
+            output.display()
+        )),
     }
 }
 
@@ -375,7 +378,10 @@ fn write_thumbnail_output(
         Err(e) if existed_regular && should_fallback_in_place(&e) => {
             write_in_place_verified(canonical_input, input_id, output, bytes)
         }
-        Err(e) => Err(format!("Could not write thumbnail {}: {e}", output.display())),
+        Err(e) => Err(format!(
+            "Could not write thumbnail {}: {e}",
+            output.display()
+        )),
     }
 }
 
@@ -556,8 +562,12 @@ fn run_cached(mode: CachedMode, input: &Path, edge: u32) -> Result<(), String> {
 
 /// Load a validated canonical native document without changing it.
 fn load(canonical_path: &Path) -> Result<Document, String> {
-    let metadata = fs::metadata(canonical_path)
-        .map_err(|e| format!("Could not inspect document {}: {e}", canonical_path.display()))?;
+    let metadata = fs::metadata(canonical_path).map_err(|e| {
+        format!(
+            "Could not inspect document {}: {e}",
+            canonical_path.display()
+        )
+    })?;
     if !metadata.is_file() || metadata.len() > cache::MAX_DOC_BYTES {
         return Err("Choose a regular .oma file up to 128 MiB".into());
     }
@@ -623,8 +633,7 @@ fn frame(doc: &Document, edge: u32, time: f32) -> Result<RgbaImage, String> {
         raw.push(color.blue());
         raw.push(color.alpha());
     }
-    let image = RgbaImage::from_raw(w, h, raw)
-        .ok_or("Could not assemble rendered frame pixels")?;
+    let image = RgbaImage::from_raw(w, h, raw).ok_or("Could not assemble rendered frame pixels")?;
     if w.max(h) > edge {
         Ok(DynamicImage::ImageRgba8(image)
             .resize(edge, edge, FilterType::Lanczos3)
@@ -652,8 +661,7 @@ fn still(doc: &Document, edge: u32, time: f32) -> Result<Vec<u8>, String> {
         raw.push(color.blue());
         raw.push(color.alpha());
     }
-    let image = RgbaImage::from_raw(w, h, raw)
-        .ok_or("Could not assemble rendered frame pixels")?;
+    let image = RgbaImage::from_raw(w, h, raw).ok_or("Could not assemble rendered frame pixels")?;
     let resized = DynamicImage::ImageRgba8(image).resize(edge, edge, FilterType::Lanczos3);
     let mut output = Cursor::new(Vec::new());
     resized
@@ -891,7 +899,12 @@ mod tests {
         assert!(parse_args(os_args(&["preview", "--input", "a.oma", "--size", "4096"])).is_err());
         assert!(parse_args(os_args(&["preview", "--input", "a.oma", "--size", "abc"])).is_err());
         assert!(parse_args(os_args(&["thumbnail", "--input", "a.oma"])).is_err());
-        assert!(parse_args(os_args(&["preview", "--input", "a.oma", "--output", "x.png"])).is_err());
+        assert!(
+            parse_args(os_args(&[
+                "preview", "--input", "a.oma", "--output", "x.png"
+            ]))
+            .is_err()
+        );
     }
 
     #[test]

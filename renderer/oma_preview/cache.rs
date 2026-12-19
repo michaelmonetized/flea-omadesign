@@ -163,10 +163,7 @@ pub fn sweep_stale_parts(root: &Path, mode_tag: &str) {
 
 /// Validate a canonical `.oma` document and its font dependencies before loading.
 pub fn validate_document(canonical_input: &Path) -> Result<(), String> {
-    let allowed = allowed_font_roots(
-        std::env::var_os("XDG_DATA_HOME"),
-        std::env::var_os("HOME"),
-    );
+    let allowed = allowed_font_roots(std::env::var_os("XDG_DATA_HOME"), std::env::var_os("HOME"));
     let uid = current_uid()?;
     let _ = inspect_and_hash(
         canonical_input,
@@ -182,10 +179,7 @@ pub fn validate_document(canonical_input: &Path) -> Result<(), String> {
 /// Identify a preview by its canonical document, renderer, Omadesign version,
 /// settings, and validated font dependencies.
 pub fn key(canonical_input: &Path, mode: &str, edge: u32) -> Result<String, String> {
-    let allowed = allowed_font_roots(
-        std::env::var_os("XDG_DATA_HOME"),
-        std::env::var_os("HOME"),
-    );
+    let allowed = allowed_font_roots(std::env::var_os("XDG_DATA_HOME"), std::env::var_os("HOME"));
     let uid = current_uid()?;
     inspect_and_hash(
         canonical_input,
@@ -203,7 +197,8 @@ fn allowed_font_roots(xdg_data: Option<OsString>, home: Option<OsString>) -> Vec
         PathBuf::from("/usr/local/share/fonts"),
     ];
     let home_dir = valid_abs_dir(home);
-    let data_dir = valid_abs_dir(xdg_data).or_else(|| home_dir.as_ref().map(|h| h.join(".local/share")));
+    let data_dir =
+        valid_abs_dir(xdg_data).or_else(|| home_dir.as_ref().map(|h| h.join(".local/share")));
     if let Some(data) = &data_dir {
         candidates.push(data.join("fonts"));
         candidates.push(data.join("omadesign/fonts"));
@@ -241,9 +236,12 @@ fn inspect_and_hash(
 ) -> Result<String, String> {
     let file = File::open(canonical_input)
         .map_err(|e| format!("Could not read document {}: {e}", canonical_input.display()))?;
-    let metadata = file
-        .metadata()
-        .map_err(|e| format!("Could not inspect document {}: {e}", canonical_input.display()))?;
+    let metadata = file.metadata().map_err(|e| {
+        format!(
+            "Could not inspect document {}: {e}",
+            canonical_input.display()
+        )
+    })?;
     if !metadata.is_file() || metadata.len() > limits.max_doc_bytes {
         return Err("Choose a regular .oma file up to 128 MiB".into());
     }
@@ -296,9 +294,8 @@ fn inspect_and_hash(
     let uses_omatype = hashing.uses_omatype || fonts.iter().any(|f| f.starts_with("omatype:"));
 
     let mut digest = Sha256::new();
-    let header = format!(
-        "oma-preview-{RENDERER_VERSION}:omadesign-{OMADESIGN_VERSION}:{mode}:{edge}"
-    );
+    let header =
+        format!("oma-preview-{RENDERER_VERSION}:omadesign-{OMADESIGN_VERSION}:{mode}:{edge}");
     feed_bytes(&mut digest, b"hdr:", header.as_bytes());
     feed_bytes(
         &mut digest,
@@ -656,9 +653,9 @@ fn hash_system_fonts(
         } else {
             let file = File::open(&canonical)
                 .map_err(|e| format!("Could not open font {}: {e}", canonical.display()))?;
-            let fmeta = file
-                .metadata()
-                .map_err(|e| format!("Could not inspect opened font {}: {e}", canonical.display()))?;
+            let fmeta = file.metadata().map_err(|e| {
+                format!("Could not inspect opened font {}: {e}", canonical.display())
+            })?;
             if !fmeta.is_file() || (fmeta.dev(), fmeta.ino()) != file_id {
                 return Err("Font file changed while validating".into());
             }
@@ -800,12 +797,10 @@ fn hash_archived_fonts(
         if brand_meta.file_type().is_symlink() || !brand_meta.is_dir() || brand_meta.uid() != uid {
             return Err("Untrusted or symlinked .omabrand directory is not supported".into());
         }
-        let dir_meta = fonts_meta
-            .map_err(|e| format!("Could not inspect {}: {e}", fonts_path.display()))?;
+        let dir_meta =
+            fonts_meta.map_err(|e| format!("Could not inspect {}: {e}", fonts_path.display()))?;
         if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() || dir_meta.uid() != uid {
-            return Err(
-                "Untrusted or symlinked .omabrand/fonts directory is not supported".into(),
-            );
+            return Err("Untrusted or symlinked .omabrand/fonts directory is not supported".into());
         }
 
         digest.update(b"arch:present");
@@ -846,7 +841,12 @@ fn directory_hash(
         .map_err(|e| format!("Could not read font folder {}: {e}", path.display()))?
         .map(|entry| entry.map(|e| e.path()))
         .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| format!("Could not read font folder entry in {}: {e}", path.display()))?;
+        .map_err(|e| {
+            format!(
+                "Could not read font folder entry in {}: {e}",
+                path.display()
+            )
+        })?;
     entries.sort();
 
     for entry in entries {
@@ -968,7 +968,12 @@ pub fn answer(root: &Path, key: &str, manifest: &Path) -> Option<String> {
 
 /// Keep the preview cache within its disk allowance (call under `cache.lock`).
 pub fn trim(root: &Path, keep: &Path) {
-    trim_to(root, keep, MAX_CACHE_BYTES, Duration::from_secs(TRIM_GRACE_SECS));
+    trim_to(
+        root,
+        keep,
+        MAX_CACHE_BYTES,
+        Duration::from_secs(TRIM_GRACE_SECS),
+    );
 }
 
 fn trim_to(root: &Path, keep: &Path, limit: u64, grace: Duration) {
@@ -980,7 +985,10 @@ fn trim_to(root: &Path, keep: &Path, limit: u64, grace: Duration) {
 
     for entry in read_dir.filter_map(Result::ok) {
         let path = entry.path();
-        if !matches!(path.extension().and_then(|e| e.to_str()), Some("png" | "mp4")) {
+        if !matches!(
+            path.extension().and_then(|e| e.to_str()),
+            Some("png" | "mp4")
+        ) {
             continue;
         }
         let Ok(meta) = fs::symlink_metadata(&path) else {
@@ -1069,7 +1077,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(r, dir.0.join(".cache/flea-omadesign"));
-        assert_eq!(fs::metadata(&r).unwrap().permissions().mode() & 0o777, 0o700);
+        assert_eq!(
+            fs::metadata(&r).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
 
         // Empty XDG_CACHE_HOME + relative HOME fails.
         assert!(root_from(Some(OsString::from("")), Some(OsString::from("rel")), uid).is_err());
@@ -1123,7 +1134,9 @@ mod tests {
         symlink(dir.0.join("nowhere"), fonts_dir.join("bad.ttf")).unwrap();
         let doc = dir.0.join("plain.oma");
         fs::write(&doc, r#"{"version":5,"doc":{"name":"Plain","layers":[]}}"#).unwrap();
-        assert!(inspect_and_hash(&doc, "thumbnail-cached", 256, &[], uid, Limits::default()).is_ok());
+        assert!(
+            inspect_and_hash(&doc, "thumbnail-cached", 256, &[], uid, Limits::default()).is_ok()
+        );
 
         // Now with omatype: and clean .omabrand/fonts containing a non-font .txt file + .otf font.
         fs::remove_file(fonts_dir.join("bad.ttf")).unwrap();
@@ -1196,9 +1209,11 @@ mod tests {
         fs::write(child.join(".omatype"), r#"{"version":1}"#).unwrap();
         let child_doc = child.join("sub.oma");
         fs::write(&child_doc, r#"{"version":5,"doc":{"font":"omatype:abcd"}}"#).unwrap();
-        let k1 = inspect_and_hash(&child_doc, "preview", 1280, &[], uid, Limits::default()).unwrap();
+        let k1 =
+            inspect_and_hash(&child_doc, "preview", 1280, &[], uid, Limits::default()).unwrap();
         fs::write(fonts_dir.join("big.ttf"), vec![b'z'; 800]).unwrap();
-        let k2 = inspect_and_hash(&child_doc, "preview", 1280, &[], uid, Limits::default()).unwrap();
+        let k2 =
+            inspect_and_hash(&child_doc, "preview", 1280, &[], uid, Limits::default()).unwrap();
         assert_eq!(k1, k2, ".omatype boundary must stop upward walk");
 
         // World-writable ancestor containing .omabrand/fonts is rejected with Err.

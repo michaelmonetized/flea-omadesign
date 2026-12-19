@@ -20,9 +20,9 @@ Requirements:
 
 - **Core install & runtime**: QML-era Flea **0.3.x** (`/usr/bin/flea`, Quickshell/QML frontend — Flea 0.3.x supplies Quickshell and its desktop integrations; GPUI Flea 0.4+ is not yet supported), Rust toolchain (`cargo`) + Omadesign native build dependencies, `git`, `sudo`, Node.js (for the Flea UI adapter), `ffmpeg` with `libx264` (required by the installer and motion previews), `util-linux` (`prlimit`, `flock`), `coreutils` (`env`), and `shared-mime-info` (`update-mime-database`).
 - **Optional Hyprland toggle (`scripts/flea-toggle`)**: `hyprctl`, `jq`, and `flock`.
-- **Optional test suites**: `tests/offline.sh` uses `bash`, `node`, and optionally `xmllint`, Qt 6 `qmllint`, `cc`/`gio-2.0`, `dbus-run-session`, and Python `gi`. `tests/render.sh` additionally needs `jq`, `ffprobe`, and ImageMagick (`identify`). `tests/native.sh` needs a live QML-era Flea/Hyprland desktop with `qs`, `hyprctl`, `jq`, and `grim`.
+- **Optional test & local CI suites**: `tests/offline.sh` uses `bash`, `node`, `jq`, `flock`, `git`, `python3`, and optionally `gitleaks`, `rustfmt`, `xmllint`, Qt 6 `qmllint`, `cc`/`gio-2.0`, `dbus-run-session`, and Python `gi`. `scripts/ci-local.sh` additionally requires `gitleaks` (fail-closed). `tests/render.sh` additionally needs `jq`, `ffprobe`, and ImageMagick (`identify`). `tests/native.sh` needs a live QML-era Flea/Hyprland desktop with `qs`, `hyprctl`, `jq`, and `grim`.
 
-`scripts/install.sh` verifies Flea UI compatibility before starting the first Rust release build, builds the headless renderer from pinned Omadesign v0.6.3 (`5f3958b3b088ec8168ec6b5e77aa97d7e19be7ef`) with locked dependencies, installs `/usr/local/bin/oma-preview`, registers the MIME type and thumbnail provider, and installs the adapter in your user data directory. If you already maintain a custom `~/.local/bin/flea`, the installer preserves it untouched and points `FLEA_BIN` in `environment.d` at the plugin's launcher instead. Ensure `~/.local/bin` precedes `/usr/bin` in `PATH` when using the managed launcher, and restart any open Flea windows after installation.
+`scripts/install.sh` verifies Flea UI compatibility before starting the first Rust release build, builds the headless renderer via `scripts/build.sh` from canonical `HurleyUS/omadesign` pinned at v0.6.3 (`5f3958b3b088ec8168ec6b5e77aa97d7e19be7ef`) with locked dependencies (defaulting `CARGO_BUILD_JOBS=2`, overridable via environment, for low-RAM hosts), installs `/usr/local/bin/oma-preview`, registers the MIME type and thumbnail provider, and installs the adapter in your user data directory. If you already maintain a custom `~/.local/bin/flea`, the installer preserves it untouched and points `FLEA_BIN` in `environment.d` at the plugin's launcher instead. Ensure `~/.local/bin` precedes `/usr/bin` in `PATH` when using the managed launcher, and restart any open Flea windows after installation.
 
 All source downloads, compiler files, and temporary build files stay inside this checkout (`.build/` and `artifacts/`).
 
@@ -61,12 +61,15 @@ Limits:
 [Native verification and screenshots](docs/verification.md) cover real list/grid/column thumbnails, static Quick Look, motion playback, pause, seek, close, archived project fonts, content-based cache refresh, native editor opening, folder defaults, and portal file dialogs.
 
 ```sh
+./scripts/ci-local.sh --strict
 ./tests/offline.sh
 ./tests/render.sh /path/to/static.oma /path/to/motion.oma
 ./tests/native.sh /path/to/three-fixtures
 ```
 
-`tests/offline.sh` runs self-contained syntax, XML, Qt 6 `qmllint`, queue scheduler, overlay (including symlink-escape and directory-row guards), GPUI Flea 0.4+ detection/fallback, script lifecycle, and mock D-Bus portal checks without requiring Flea or a Rust build. Additional helpers live at `tests/project-fonts.mjs` (archives installed text-layer fonts into `.omabrand/fonts`) and `tests/portal.c` (GLib desktop portal `OpenFile` verification client). The native fixture folder contains three documents sorted as two motion files followed by one static file (the second motion fixture has a two-second timeline). The installed adapter adds no custom IPC methods; the verification driver exists only in the generated test UI.
+`scripts/ci-local.sh` runs the headless, fail-closed local CI suite without requiring Flea or a Rust build: repo symlink hygiene, shell/JS syntax checks, `rustfmt --edition 2024 --check` on `renderer/`, `./tests/offline.sh`, and fail-closed `gitleaks` secret scanning (`HEAD`, staged changes, and `O_NOFOLLOW`-staged working-tree files). Passing `--strict` (or `FLEET_CI_STRICT=1`) fails if optional CI dependencies (`rustfmt`, `xmllint`, Qt 6 `qmllint`, `cc`/`gio-2.0`, `dbus-run-session` + Python `gi`) are unavailable.
+
+`tests/offline.sh` runs self-contained syntax, XML, Qt 6 `qmllint`, queue scheduler, overlay (including symlink-escape and directory-row guards), GPUI Flea 0.4+ detection/fallback, script lifecycle, mock D-Bus portal, and `ci-local.sh`/`build.sh` preflight regression checks without requiring Flea or a Rust build. Additional helpers live at `tests/project-fonts.mjs` (archives installed text-layer fonts into `.omabrand/fonts`) and `tests/portal.c` (GLib desktop portal `OpenFile` verification client). The native fixture folder contains three documents sorted as two motion files followed by one static file (the second motion fixture has a two-second timeline). The installed adapter adds no custom IPC methods; the verification driver exists only in the generated test UI.
 
 ## Troubleshooting
 

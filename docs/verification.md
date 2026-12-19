@@ -44,6 +44,17 @@ Checked on an `x86_64` Omarchy host against the official `omarchy/flea 0.4.3-1` 
 - A fully isolated, non-GUI sandbox check against the extracted official `omarchy/flea 0.4.3-1` package verified clean exit-2 detection in `scripts/install.sh` and `scripts/refresh.sh` (zero side effects) and clean fallback execution in `scripts/flea` (`flea --version` -> `0.4.3`).
 - Live `./tests/render.sh`, live `./tests/native.sh`, and recapturing `docs/column-preview.png` were not run on this host because `oma-preview` and `flea` were not installed locally.
 
+## Headless local CI verification (19 December 2026)
+
+- `./scripts/ci-local.sh --strict` (`FLEET_CI_STRICT=1`) runs headlessly on `x86_64` Linux without requiring Flea or a Rust Cargo build, verifying:
+  - Repo symlink hygiene across tracked source trees (`scripts/`, `tests/`, `ui/`, `renderer/`, `packaging/`, `docs/`) and the git index.
+  - Shell (`bash -n`) and JavaScript (`node --check`) syntax checks.
+  - `rustfmt --edition 2024 --check` formatting verification on `renderer/oma-preview.rs` and `renderer/oma_preview/cache.rs`.
+  - The full `./tests/offline.sh` suite (all 8 sections, including isolated `scripts/ci-local.sh` and `scripts/build.sh` fail-closed preflight regression checks).
+  - Fail-closed `gitleaks` override checks and secret scanning over `HEAD`, staged diffs, and `O_NOFOLLOW`-staged working-tree files.
+- Verified canonical `https://github.com/HurleyUS/omadesign.git` tag `v0.6.3` resolves to exact pinned commit `5f3958b3b088ec8168ec6b5e77aa97d7e19be7ef`.
+- Live `./tests/render.sh`, live `./tests/native.sh`, and recapturing `docs/column-preview.png` remain pending a host with built Omadesign 0.6.3 `oma-preview` and QML-era Flea 0.3.x.
+
 ## Desktop replacement
 
 Flea replaced Nautilus's folder association, Gudfiles's FileManager1 registration, and Synchro's chooser registration. Nautilus, Thunar, Thunar's required xfdesktop package, and Synchro were removed. Gudfiles and remaining local Synchro launchers, registrations, and the index service were retired.
