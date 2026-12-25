@@ -359,17 +359,32 @@ check_optional_tool() {
   fi
 }
 
-opt_rustfmt=0; { command -v rustfmt >/dev/null 2>&1 && rustfmt --version >/dev/null 2>&1; } && opt_rustfmt=1
-opt_xmllint=0; command -v xmllint >/dev/null 2>&1 && opt_xmllint=1
-opt_qmllint=0; { [[ -x /usr/lib/qt6/bin/qmllint ]] || command -v qmllint6 >/dev/null 2>&1; } && opt_qmllint=1
-opt_portal_cc=0; { command -v cc >/dev/null 2>&1 && command -v pkg-config >/dev/null 2>&1 && pkg-config --exists gio-2.0; } && opt_portal_cc=1
-opt_dbus_gi=0; { command -v dbus-run-session >/dev/null 2>&1 && python3 -I -B -c 'import gi; gi.require_version("Gio", "2.0"); from gi.repository import Gio, GLib' 2>/dev/null; } && opt_dbus_gi=1
+# Optional probes stay unset until after cheap fail-closed stages so nested
+# fail-fast CI regressions do not pay rustfmt/gi/node/gitleaks startup.
+opt_rustfmt=0
+opt_xmllint=0
+opt_qmllint=0
+opt_portal_cc=0
+opt_dbus_gi=0
 
-check_optional_tool "rustfmt" "renderer/ formatting check" "$opt_rustfmt"
-check_optional_tool "xmllint" "tests/offline.sh" "$opt_xmllint"
-check_optional_tool "Qt6 qmllint" "tests/offline.sh" "$opt_qmllint"
-check_optional_tool "cc + gio-2.0" "tests/offline.sh" "$opt_portal_cc"
-check_optional_tool "dbus-run-session + python3 gi" "tests/offline.sh" "$opt_dbus_gi"
+probe_optional_tools() {
+  opt_rustfmt=0; { command -v rustfmt >/dev/null 2>&1 && rustfmt --version >/dev/null 2>&1; } && opt_rustfmt=1
+  opt_xmllint=0; command -v xmllint >/dev/null 2>&1 && opt_xmllint=1
+  opt_qmllint=0; { [[ -x /usr/lib/qt6/bin/qmllint ]] || command -v qmllint6 >/dev/null 2>&1; } && opt_qmllint=1
+  opt_portal_cc=0; { command -v cc >/dev/null 2>&1 && command -v pkg-config >/dev/null 2>&1 && pkg-config --exists gio-2.0; } && opt_portal_cc=1
+  opt_dbus_gi=0; { command -v dbus-run-session >/dev/null 2>&1 && python3 -I -B -c 'import gi; gi.require_version("Gio", "2.0"); from gi.repository import Gio, GLib' 2>/dev/null; } && opt_dbus_gi=1
+
+  check_optional_tool "rustfmt" "renderer/ formatting check" "$opt_rustfmt"
+  check_optional_tool "xmllint" "tests/offline.sh" "$opt_xmllint"
+  check_optional_tool "Qt6 qmllint" "tests/offline.sh" "$opt_qmllint"
+  check_optional_tool "cc + gio-2.0" "tests/offline.sh" "$opt_portal_cc"
+  check_optional_tool "dbus-run-session + python3 gi" "tests/offline.sh" "$opt_dbus_gi"
+
+  # command -v is enough for the banner; `gitleaks version` / `node --version`
+  # cost ~1s each and Suite 8 re-enters ci-local.sh many times.
+  printf '[ci-local] repo=%s node=%s gitleaks=%s rustfmt=%d strict=%d tmpdir=%s\n' \
+    "$REPO_DIR" "$(command -v node)" "$(command -v gitleaks)" "$opt_rustfmt" "$STRICT" "$TMPDIR"
+}
 
 stages_run=0
 run_stage() {
@@ -382,9 +397,6 @@ run_stage() {
   stages_run=$((stages_run + 1))
   printf -- '--- [ci-local] %s OK (%ds) ---\n' "$label" "$elapsed"
 }
-
-printf '[ci-local] repo=%s node=%s gitleaks=%s rustfmt=%d strict=%d tmpdir=%s\n' \
-  "$REPO_DIR" "$(node --version)" "$(gitleaks version 2>/dev/null || echo unknown)" "$opt_rustfmt" "$STRICT" "$TMPDIR"
 
 # Stage 1: Fail-closed repo symlink hygiene
 check_repo_symlinks() {
@@ -446,6 +458,8 @@ check_no_gitleaks_overrides() {
   printf 'No gitleaks override files found.\n'
 }
 run_stage "gitleaks override preflight" check_no_gitleaks_overrides
+
+probe_optional_tools
 
 # Stage 3: Syntax checks on all scripts/ and tests/ shell & JS files
 check_syntax() {
