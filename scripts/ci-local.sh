@@ -6,6 +6,13 @@
 #   ~/Projects/fleet-ci/run-ci.sh --no-pull ~/Projects/flea-omadesign
 set -euo pipefail
 
+# Scrub any inherited exported shell functions (BASH_FUNC_*) so callers cannot
+# shadow builtins/binaries such as env, find, bash, git, or pkg-config.
+while IFS= read -r _fn; do
+  [[ -n "$_fn" ]] && builtin unset -f -- "$_fn"
+done < <(builtin compgen -A function || true)
+unset _fn
+
 unset CDPATH GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR \
   GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_PREFIX \
   GIT_EXTERNAL_DIFF GIT_CONFIG GIT_CONFIG_GLOBAL GIT_CONFIG_SYSTEM \
@@ -80,7 +87,7 @@ bootstrap_path() {
     home_clean="${home_clean%/}"
   done
   local -a preferred=()
-  if [[ -n "$home_clean" && "$home_clean" != "/" && ! -L "$home_clean" && -d "$home_clean" ]]; then
+  if [[ -n "$home_clean" && "$home_clean" == /* && "$home_clean" != "/" && ! -L "$home_clean" && -d "$home_clean" ]]; then
     preferred=(
       "$home_clean/.local/bin"
       "$home_clean/.vite-plus/bin"
@@ -171,11 +178,25 @@ trap 'on_signal 129' HUP
 
 bootstrap_path
 
-# Fail-fast required tools (python3 for atomic path/staging helpers; gitleaks is always fail-closed)
-command -v python3 >/dev/null 2>&1 || die "Required tool not found on PATH: python3"
+# Resolve an executable regular file (or symlink to one) on PATH.
+# Pairing `type -P` with `-f && -x` rejects non-executable files and FIFOs.
+resolve_exec() {
+  local name="$1" p
+  p="$(type -P -- "$name" 2>/dev/null || true)"
+  if [[ -n "$p" && -f "$p" && -x "$p" ]]; then
+    printf '%s' "$p"
+    return 0
+  fi
+  return 1
+}
+
+# Fail-fast required tools (python3 for atomic path/staging helpers; gitleaks is always fail-closed).
+resolve_exec python3 >/dev/null || die "Required tool not found on PATH: python3"
 for tool in bash node git jq flock gitleaks; do
-  command -v "$tool" >/dev/null 2>&1 || die "Required tool not found on PATH: $tool"
+  resolve_exec "$tool" >/dev/null || die "Required tool not found on PATH: $tool"
 done
+NODE_BIN="$(resolve_exec node)"
+GITLEAKS_BIN="$(resolve_exec gitleaks)"
 
 # Validate paths via Python (zero realpath/cp PATH dependency, trailing-slash symlink safe).
 # mode=absdir: require absolute, non-'/', no '..', non-symlink existing dir, canonical != '/'.
@@ -367,12 +388,15 @@ opt_qmllint=0
 opt_portal_cc=0
 opt_dbus_gi=0
 
+RUSTFMT_BIN=""
+
 probe_optional_tools() {
-  opt_rustfmt=0; { command -v rustfmt >/dev/null 2>&1 && rustfmt --version >/dev/null 2>&1; } && opt_rustfmt=1
-  opt_xmllint=0; command -v xmllint >/dev/null 2>&1 && opt_xmllint=1
-  opt_qmllint=0; { [[ -x /usr/lib/qt6/bin/qmllint ]] || command -v qmllint6 >/dev/null 2>&1; } && opt_qmllint=1
-  opt_portal_cc=0; { command -v cc >/dev/null 2>&1 && command -v pkg-config >/dev/null 2>&1 && pkg-config --exists gio-2.0; } && opt_portal_cc=1
-  opt_dbus_gi=0; { command -v dbus-run-session >/dev/null 2>&1 && python3 -I -B -c 'import gi; gi.require_version("Gio", "2.0"); from gi.repository import Gio, GLib' 2>/dev/null; } && opt_dbus_gi=1
+  RUSTFMT_BIN="$(resolve_exec rustfmt || true)"
+  opt_rustfmt=0; { [[ -n "$RUSTFMT_BIN" ]] && "$RUSTFMT_BIN" --version >/dev/null 2>&1; } && opt_rustfmt=1
+  opt_xmllint=0; resolve_exec xmllint >/dev/null && opt_xmllint=1
+  opt_qmllint=0; { [[ -f /usr/lib/qt6/bin/qmllint && -x /usr/lib/qt6/bin/qmllint ]] || resolve_exec qmllint6 >/dev/null; } && opt_qmllint=1
+  opt_portal_cc=0; { resolve_exec cc >/dev/null && resolve_exec pkg-config >/dev/null && pkg-config --exists gio-2.0; } && opt_portal_cc=1
+  opt_dbus_gi=0; { resolve_exec dbus-run-session >/dev/null && python3 -I -B -c 'import gi; gi.require_version("Gio", "2.0"); from gi.repository import Gio, GLib' 2>/dev/null; } && opt_dbus_gi=1
 
   check_optional_tool "rustfmt" "renderer/ formatting check" "$opt_rustfmt"
   check_optional_tool "xmllint" "tests/offline.sh" "$opt_xmllint"
@@ -380,10 +404,10 @@ probe_optional_tools() {
   check_optional_tool "cc + gio-2.0" "tests/offline.sh" "$opt_portal_cc"
   check_optional_tool "dbus-run-session + python3 gi" "tests/offline.sh" "$opt_dbus_gi"
 
-  # command -v is enough for the banner; `gitleaks version` / `node --version`
+  # Resolved PATH entries are enough for the banner; `gitleaks version` / `node --version`
   # cost ~1s each and Suite 8 re-enters ci-local.sh many times.
   printf '[ci-local] repo=%s node=%s gitleaks=%s rustfmt=%d strict=%d tmpdir=%s\n' \
-    "$REPO_DIR" "$(command -v node)" "$(command -v gitleaks)" "$opt_rustfmt" "$STRICT" "$TMPDIR"
+    "$REPO_DIR" "$NODE_BIN" "$GITLEAKS_BIN" "$opt_rustfmt" "$STRICT" "$TMPDIR"
 }
 
 stages_run=0
@@ -502,7 +526,7 @@ check_syntax() {
   done
   for f in "${js_files[@]}"; do
     printf 'node --check -- %s\n' "$f"
-    node --check -- "$f"
+    "$NODE_BIN" --check -- "$f"
   done
 }
 run_stage "syntax checks (scripts/ and tests/)" check_syntax
@@ -526,7 +550,7 @@ check_rustfmt() {
 
   # Single-pass rustfmt on crate root traverses #[path = "oma_preview/cache.rs"] mod cache; once.
   printf 'rustfmt --edition 2024 --config-path %s --color never --check -- renderer/oma-preview.rs\n' "$EMPTY_RUSTFMT"
-  rustfmt --edition 2024 --config-path "$EMPTY_RUSTFMT" --color never --check -- renderer/oma-preview.rs
+  "$RUSTFMT_BIN" --edition 2024 --config-path "$EMPTY_RUSTFMT" --color never --check -- renderer/oma-preview.rs
 }
 if (( opt_rustfmt == 1 )); then
   run_stage "rustfmt --edition 2024 --check (renderer/)" check_rustfmt
@@ -705,7 +729,7 @@ run_gitleaks_scan() {
       printf 'Scanning HEAD commit history with gitleaks...\n'
       env -u GITLEAKS_CONFIG -u GITLEAKS_CONFIG_TOML \
         TMPDIR="$CI_WORK/tmp" TMP="$CI_WORK/tmp" TEMP="$CI_WORK/tmp" \
-        gitleaks git --no-banner --no-color --redact --ignore-gitleaks-allow \
+        "$GITLEAKS_BIN" git --no-banner --no-color --redact --ignore-gitleaks-allow \
         --gitleaks-ignore-path "$EMPTY_IGNORE" --log-opts="HEAD"
       scans_run=$((scans_run + 1))
     fi
@@ -716,7 +740,7 @@ run_gitleaks_scan() {
       printf 'Scanning staged changes with gitleaks...\n'
       env -u GITLEAKS_CONFIG -u GITLEAKS_CONFIG_TOML \
         TMPDIR="$CI_WORK/tmp" TMP="$CI_WORK/tmp" TEMP="$CI_WORK/tmp" \
-        gitleaks git --staged --no-banner --no-color --redact --ignore-gitleaks-allow \
+        "$GITLEAKS_BIN" git --staged --no-banner --no-color --redact --ignore-gitleaks-allow \
         --gitleaks-ignore-path "$EMPTY_IGNORE"
       scans_run=$((scans_run + 1))
     elif (( staged_rc > 1 )); then
@@ -733,7 +757,7 @@ run_gitleaks_scan() {
       printf 'Scanning %d unstaged/untracked working-tree file(s) with gitleaks dir...\n' "$copied"
       env -u GITLEAKS_CONFIG -u GITLEAKS_CONFIG_TOML \
         TMPDIR="$CI_WORK/tmp" TMP="$CI_WORK/tmp" TEMP="$CI_WORK/tmp" \
-        gitleaks dir --max-archive-depth 2 --no-banner --no-color --redact \
+        "$GITLEAKS_BIN" dir --max-archive-depth 2 --no-banner --no-color --redact \
         --ignore-gitleaks-allow --gitleaks-ignore-path "$EMPTY_IGNORE" \
         -- "$CI_WORK/wt-scan"
       scans_run=$((scans_run + 1))
@@ -750,7 +774,7 @@ run_gitleaks_scan() {
     printf 'Scanning %d non-git file(s) with gitleaks dir...\n' "$copied"
     env -u GITLEAKS_CONFIG -u GITLEAKS_CONFIG_TOML \
       TMPDIR="$CI_WORK/tmp" TMP="$CI_WORK/tmp" TEMP="$CI_WORK/tmp" \
-      gitleaks dir --max-archive-depth 2 --no-banner --no-color --redact \
+      "$GITLEAKS_BIN" dir --max-archive-depth 2 --no-banner --no-color --redact \
       --ignore-gitleaks-allow --gitleaks-ignore-path "$EMPTY_IGNORE" \
       -- "$CI_WORK/wt-scan"
   fi

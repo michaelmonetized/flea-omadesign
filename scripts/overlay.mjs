@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -10,20 +11,74 @@ class AdapterMismatchError extends Error {
 
 function isInsideOrEqual(a, b) {
   const rel = path.relative(a, b);
-  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+  return rel === '' || (rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
 }
 
 function writeAtomic(target, content) {
   const dir = path.dirname(target);
   const base = path.basename(target);
-  const tmp = path.join(dir, `.${base}.${process.pid}.${Math.random().toString(16).slice(2)}.tmp`);
+  const flags = fs.constants.O_WRONLY
+    | fs.constants.O_CREAT
+    | fs.constants.O_EXCL
+    | (fs.constants.O_NOFOLLOW ?? 0);
+  let tmp = null;
+  let fd = null;
+  for (let attempt = 0; attempt < 8; attempt++) {
+    const candidate = path.join(dir, `.${base}.${process.pid}.${crypto.randomBytes(12).toString('hex')}.tmp`);
+    try {
+      fd = fs.openSync(candidate, flags, 0o644);
+      tmp = candidate;
+      break;
+    } catch (err) {
+      if (err.code === 'EEXIST') continue;
+      throw err;
+    }
+  }
+  if (fd === null || tmp === null) {
+    throw new Error(`Could not allocate unique temporary file for ${base}`);
+  }
   try {
-    fs.writeFileSync(tmp, content, { mode: 0o644 });
+    try {
+      fs.writeFileSync(fd, content);
+    } finally {
+      fs.closeSync(fd);
+    }
     fs.renameSync(tmp, target);
   } catch (err) {
     try { fs.unlinkSync(tmp); } catch {}
     throw err;
   }
+}
+
+function makeSubdirsWritable(rootDir) {
+  let stat;
+  try {
+    stat = fs.lstatSync(rootDir);
+  } catch {
+    return;
+  }
+  if (stat.isSymbolicLink() || !stat.isDirectory()) return;
+  try { fs.chmodSync(rootDir, stat.mode | 0o700); } catch {}
+  let entries;
+  try {
+    entries = fs.readdirSync(rootDir, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  for (const entry of entries) {
+    if (entry.isDirectory() && !entry.isSymbolicLink()) {
+      makeSubdirsWritable(path.join(rootDir, entry.name));
+    }
+  }
+}
+
+function safeRemoveCreatedDest(dest) {
+  try {
+    const st = fs.lstatSync(dest);
+    if (st.isSymbolicLink() || !st.isDirectory()) return;
+    makeSubdirsWritable(dest);
+    fs.rmSync(dest, { recursive: true, force: true });
+  } catch {}
 }
 
 function countOccurrences(text, needle) {
@@ -37,19 +92,33 @@ function countOccurrences(text, needle) {
 }
 
 function assertSafeDestTarget(destRootReal, target, relLabel, { requireExisting = false, missingAsMismatch = false } = {}) {
-  const parent = path.dirname(target);
-  let realParent;
-  try {
-    realParent = fs.realpathSync(parent);
-  } catch (err) {
-    if (err.code === 'ENOENT' && missingAsMismatch) {
-      throw new AdapterMismatchError(`Flea changed UI layout: missing ${relLabel}.`);
-    }
-    throw err;
+  const parts = relLabel.split('/').filter(Boolean);
+  if (parts.length === 0 || parts.some((p) => p === '.' || p === '..')) {
+    throw new Error(`Refusing unsafe target path: ${relLabel}`);
   }
+
+  let cur = destRootReal;
+  for (let i = 0; i < parts.length - 1; i++) {
+    cur = path.join(cur, parts[i]);
+    let dirStat;
+    try {
+      dirStat = fs.lstatSync(cur);
+    } catch (err) {
+      if (err.code === 'ENOENT' && missingAsMismatch) {
+        throw new AdapterMismatchError(`Flea changed UI layout: missing ${relLabel}.`);
+      }
+      throw err;
+    }
+    if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+      throw new Error(`Refusing symlinked or non-directory parent in destination: ${relLabel}`);
+    }
+  }
+
+  const realParent = fs.realpathSync(cur);
   if (!isInsideOrEqual(destRootReal, realParent)) {
     throw new Error(`Refusing target outside destination directory: ${relLabel}`);
   }
+
   let stat;
   try {
     stat = fs.lstatSync(target);
@@ -72,6 +141,31 @@ function assertSafeDestTarget(destRootReal, target, relLabel, { requireExisting 
   if (!isInsideOrEqual(destRootReal, realTarget)) {
     throw new Error(`Refusing target outside destination directory: ${relLabel}`);
   }
+}
+
+function readPluginAsset(realPlugin, relPath) {
+  const parts = relPath.split('/').filter(Boolean);
+  if (parts.length === 0 || parts.some((p) => p === '.' || p === '..')) {
+    throw new Error(`Refusing unsafe plugin asset path: ${relPath}`);
+  }
+  let cur = realPlugin;
+  for (let i = 0; i < parts.length - 1; i++) {
+    cur = path.join(cur, parts[i]);
+    const st = fs.lstatSync(cur);
+    if (st.isSymbolicLink() || !st.isDirectory()) {
+      throw new Error(`Refusing symlinked or non-directory plugin path: ${relPath}`);
+    }
+  }
+  const full = path.join(cur, parts[parts.length - 1]);
+  const st = fs.lstatSync(full);
+  if (st.isSymbolicLink() || !st.isFile()) {
+    throw new Error(`Refusing symlinked or non-regular plugin asset: ${relPath}`);
+  }
+  const realFile = fs.realpathSync(full);
+  if (!isInsideOrEqual(realPlugin, realFile)) {
+    throw new Error(`Refusing plugin asset outside plugin directory: ${relPath}`);
+  }
+  return fs.readFileSync(realFile);
 }
 
 function readRequiredUiFile(destRootReal, target, file) {
@@ -107,29 +201,31 @@ function patchFile(destRootReal, destination, file, edits) {
   writeAtomic(target, text);
 }
 
+let createdDest = null;
 try {
   const [source, destination, plugin] = process.argv.slice(2);
   if (!source || !destination || !plugin) {
     throw new Error('Pass packaged UI, output directory, and plugin directory.');
   }
 
-  let destExists = false;
-  try {
-    fs.lstatSync(destination);
-    destExists = true;
-  } catch (err) {
-    if (err.code !== 'ENOENT') throw err;
+  const realSource = fs.realpathSync(source);
+  if (!fs.statSync(realSource).isDirectory()) {
+    throw new Error(`Packaged UI source is not a directory: ${source}`);
   }
-  if (destExists) {
-    throw new Error(`Destination already exists: ${destination}`);
+  const realPlugin = fs.realpathSync(plugin);
+  if (!fs.statSync(realPlugin).isDirectory()) {
+    throw new Error(`Plugin directory is not a directory: ${plugin}`);
   }
 
-  const realSource = fs.realpathSync(source);
-  const realPlugin = fs.realpathSync(plugin);
   const resolvedDest = path.resolve(destination);
-  const destParentReal = fs.existsSync(path.dirname(resolvedDest))
-    ? fs.realpathSync(path.dirname(resolvedDest))
-    : path.dirname(resolvedDest);
+  const destParent = path.dirname(resolvedDest);
+  if (resolvedDest === destParent) {
+    throw new Error(`Refusing root directory as destination: ${destination}`);
+  }
+  const destParentReal = fs.realpathSync(destParent);
+  if (!fs.statSync(destParentReal).isDirectory()) {
+    throw new Error(`Destination parent is not a directory: ${destParent}`);
+  }
   const realDest = path.join(destParentReal, path.basename(resolvedDest));
 
   if (isInsideOrEqual(realSource, realDest) || isInsideOrEqual(realDest, realSource)) {
@@ -139,23 +235,41 @@ try {
     throw new Error('Output directory must not overlap plugin directory.');
   }
 
-  fs.cpSync(source, destination, { recursive: true, verbatimSymlinks: true });
-  const destRootReal = fs.realpathSync(destination);
+  try {
+    fs.mkdirSync(realDest);
+  } catch (err) {
+    if (err.code === 'EEXIST') {
+      throw new Error(`Destination already exists: ${destination}`);
+    }
+    throw err;
+  }
+  createdDest = realDest;
 
-  patchFile(destRootReal, destination, 'js/Kinds.js', [{
+  fs.cpSync(realSource, realDest, { recursive: true, verbatimSymlinks: true });
+  const destRootReal = fs.realpathSync(realDest);
+  if (destRootReal !== realDest) {
+    throw new Error(`Refusing destination resolving through symlink: ${destination}`);
+  }
+
+  assertSafeDestTarget(destRootReal, path.join(destRootReal, 'boot', 'shell.qml'), 'boot/shell.qml', {
+    requireExisting: true,
+    missingAsMismatch: true,
+  });
+
+  patchFile(destRootReal, destRootReal, 'js/Kinds.js', [{
     before: 'function quickLookKind(icon, name) {',
     after: 'function quickLookKind(icon, name) {\n    if (/\\.oma$/i.test(name)) return IMAGE'
   }]);
-  patchFile(destRootReal, destination, 'js/Facts.js', [{
+  patchFile(destRootReal, destRootReal, 'js/Facts.js', [{
     before: '    if (kindName === UNKNOWN_KIND) {',
     after: '    if (row && /\\.oma$/i.test(row.n)) return IMAGE\n    if (kindName === UNKNOWN_KIND) {'
   }]);
-  patchFile(destRootReal, destination, 'js/Thumbs.js', [{
+  patchFile(destRootReal, destRootReal, 'js/Thumbs.js', [{
     before: 'function allowed(row, mode) {',
     after: 'function allowed(row, mode) {\n    if (row && /\\.oma$/i.test(row.n)) return false'
   }]);
 
-  patchFile(destRootReal, destination, 'Preview.qml', [
+  patchFile(destRootReal, destRootReal, 'Preview.qml', [
     {
       before: 'imageLoader.source = root.isImage ? "PreviewImage.qml" : ""',
       after: 'imageLoader.source = root.isImage ? (/\\.oma$/i.test(root.path) ? "PreviewOma.qml" : "PreviewImage.qml") : ""'
@@ -182,19 +296,19 @@ try {
     }
   ]);
 
-  patchFile(destRootReal, destination, 'js/Focus.js', [{
+  patchFile(destRootReal, destRootReal, 'js/Focus.js', [{
     before: 'root.preview.isMedia',
     after: '(root.preview.isMedia || root.preview.isOmaMotion)',
     all: true
   }]);
-  patchFile(destRootReal, destination, 'js/PreviewKeys.js', [{
+  patchFile(destRootReal, destRootReal, 'js/PreviewKeys.js', [{
     before: 'root.preview.isMedia',
     after: '(root.preview.isMedia || root.preview.isOmaMotion)',
     all: true
   }]);
 
   for (const file of ['Row.qml', 'GridTile.qml', 'ColumnRow.qml']) {
-    const target = path.join(destination, file);
+    const target = path.join(destRootReal, file);
     const original = readRequiredUiFile(destRootReal, target, file);
     if (!/\broot\.thumb\b/.test(original)) {
       throw new AdapterMismatchError(`Flea changed ${file}'s thumbnail reference.`);
@@ -223,21 +337,21 @@ try {
   }
 
   for (const file of ['List.qml', 'GridArea.qml']) {
-    patchFile(destRootReal, destination, file, [{
+    patchFile(destRootReal, destRootReal, file, [{
       before: 'row: root.pane.rowFor(listingIndex)',
       after: 'row: root.pane.rowFor(listingIndex)\n        omaPath: row && !row.d ? root.pane.join(root.pane.path, row.n) : ""'
     }]);
   }
-  patchFile(destRootReal, destination, 'ColumnPane.qml', [{
+  patchFile(destRootReal, destRootReal, 'ColumnPane.qml', [{
     before: 'thumb: root.pane !== null && Thumbs.allowed(row, ViewState.thumbnailMode)',
     after: 'omaPath: root.pane && row && !row.d ? root.pane.join(root.pane.path, row.n) : ""\n            thumb: root.pane !== null && Thumbs.allowed(row, ViewState.thumbnailMode)'
   }]);
-  patchFile(destRootReal, destination, 'PickerList.qml', [{
+  patchFile(destRootReal, destRootReal, 'PickerList.qml', [{
     before: 'row: cell.shownRow',
     after: 'row: cell.shownRow\n            omaPath: row && !row.d && !root.picker.recent && root.picker.path ? (root.picker.path === "/" ? "/" : root.picker.path + "/") + row.n : ""'
   }]);
 
-  patchFile(destRootReal, destination, 'PreviewColumn.qml', [
+  patchFile(destRootReal, destRootReal, 'PreviewColumn.qml', [
     {
       before: '    readonly property bool wantsThumb:',
       after: '    readonly property bool oma: /\\.oma$/i.test(root.path)\n    readonly property bool wantsThumb: !root.oma &&'
@@ -274,29 +388,27 @@ try {
     }
   ]);
 
-  const qmldirPath = path.join(destination, 'qmldir');
+  const qmldirPath = path.join(destRootReal, 'qmldir');
   let qmldirText = readRequiredUiFile(destRootReal, qmldirPath, 'qmldir');
 
   // Copy JS library outside the .qml qmldir registration loop.
-  const queueTarget = path.join(destination, 'OmaQueue.js');
+  const queueTarget = path.join(destRootReal, 'OmaQueue.js');
   assertSafeDestTarget(destRootReal, queueTarget, 'OmaQueue.js');
-  writeAtomic(
-    queueTarget,
-    fs.readFileSync(path.join(plugin, 'ui', 'OmaQueue.js'))
-  );
+  writeAtomic(queueTarget, readPluginAsset(realPlugin, 'ui/OmaQueue.js'));
 
   for (const file of ['OmaRender.qml', 'OmaThumbnail.qml', 'PreviewOma.qml']) {
-    const assetTarget = path.join(destination, file);
+    const assetTarget = path.join(destRootReal, file);
     assertSafeDestTarget(destRootReal, assetTarget, file);
-    writeAtomic(
-      assetTarget,
-      fs.readFileSync(path.join(plugin, 'ui', file))
-    );
+    writeAtomic(assetTarget, readPluginAsset(realPlugin, `ui/${file}`));
     qmldirText += `\n${file.slice(0, -4)} 1.0 ${file}\n`;
   }
   assertSafeDestTarget(destRootReal, qmldirPath, 'qmldir', { requireExisting: true, missingAsMismatch: true });
   writeAtomic(qmldirPath, qmldirText);
+  createdDest = null;
 } catch (err) {
+  if (createdDest !== null) {
+    safeRemoveCreatedDest(createdDest);
+  }
   console.error(`flea-omadesign overlay: ${err.message}`);
   process.exit(err instanceof AdapterMismatchError ? 2 : 1);
 }

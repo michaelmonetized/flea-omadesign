@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+unset CDPATH
 
 force=0
 while [[ $# -gt 0 ]]; do
@@ -19,31 +20,64 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-if [[ -z "${HOME:-}" || "$HOME" != /* || "$HOME" == "/" || "$HOME" == *$'\n'* ]]; then
+strip_trailing_slashes() {
+  local p="$1"
+  while [[ "$p" != "/" && "$p" == */ ]]; do
+    p="${p%/}"
+  done
+  printf '%s' "$p"
+}
+
+has_dotdot() {
+  case "/$1/" in
+    */./*|*/../*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+if [[ -z "${HOME:-}" || "$HOME" != /* || "$HOME" == *$'\n'* || "$HOME" == *$'\r'* ]] || has_dotdot "$HOME"; then
+  echo 'flea-omadesign refresh: HOME must be a valid absolute path.' >&2
+  exit 1
+fi
+home_dir=$(strip_trailing_slashes "$HOME")
+if [[ "$home_dir" == "/" ]]; then
   echo 'flea-omadesign refresh: HOME must be a valid absolute path.' >&2
   exit 1
 fi
 
 valid_xdg_dir() {
-  local val="$1" fallback="$2"
-  if [[ -n "$val" && "$val" == /* && "$val" != "/" && "$val" != *$'\n'* ]]; then
-    printf '%s' "${val%/}"
-  else
-    printf '%s' "$fallback"
+  local val="$1" fallback="$2" clean
+  if [[ -n "$val" && "$val" == /* && "$val" != *$'\n'* && "$val" != *$'\r'* ]] && ! has_dotdot "$val"; then
+    clean=$(strip_trailing_slashes "$val")
+    if [[ "$clean" != "/" ]]; then
+      printf '%s' "$clean"
+      return 0
+    fi
   fi
+  printf '%s' "$fallback"
 }
 
 flea_system_bin="${FLEA_SYSTEM_BIN:-/usr/bin/flea}"
 flea_package_ui="${FLEA_PACKAGE_UI:-/usr/share/flea/ui}"
-if [[ "$flea_system_bin" != /* || "$flea_system_bin" == *$'\n'* ]]; then
+if [[ "$flea_system_bin" != /* || "$flea_system_bin" == *$'\n'* || "$flea_system_bin" == *$'\r'* ]] || has_dotdot "$flea_system_bin"; then
   echo 'flea-omadesign refresh: FLEA_SYSTEM_BIN must be an absolute path.' >&2
   exit 1
 fi
-if [[ "$flea_package_ui" != /* || "$flea_package_ui" == *$'\n'* ]]; then
+flea_system_bin=$(strip_trailing_slashes "$flea_system_bin")
+if [[ "$flea_system_bin" == "/" ]]; then
+  echo 'flea-omadesign refresh: FLEA_SYSTEM_BIN must be an absolute path.' >&2
+  exit 1
+fi
+if [[ "$flea_package_ui" != /* || "$flea_package_ui" == *$'\n'* || "$flea_package_ui" == *$'\r'* ]] || has_dotdot "$flea_package_ui"; then
   echo 'flea-omadesign refresh: FLEA_PACKAGE_UI must be an absolute path.' >&2
   exit 1
 fi
-if [[ ! -e "$flea_system_bin" ]]; then
+flea_package_ui=$(strip_trailing_slashes "$flea_package_ui")
+if [[ "$flea_package_ui" == "/" ]]; then
+  echo 'flea-omadesign refresh: FLEA_PACKAGE_UI must be an absolute path.' >&2
+  exit 1
+fi
+if [[ ! -f "$flea_system_bin" || ! -x "$flea_system_bin" ]]; then
   echo "flea-omadesign refresh: Flea binary not found at $flea_system_bin." >&2
   exit 1
 fi
@@ -75,7 +109,7 @@ if [[ ! -d "$flea_package_ui" ]]; then
   exit 1
 fi
 
-data=$(valid_xdg_dir "${XDG_DATA_HOME:-}" "${HOME%/}/.local/share")
+data=$(valid_xdg_dir "${XDG_DATA_HOME:-}" "$home_dir/.local/share")
 root=$(cd -- "$(dirname -- "$0")/.." && pwd)
 root_base=$(basename -- "$root")
 root_parent=$(dirname -- "$root")
@@ -116,49 +150,58 @@ compute_stamp() {
 }
 
 stamp=$(compute_stamp)
-if [[ "$force" -eq 0 && -f "$state/ui.stamp" && ! -L "$state/ui.stamp" && -f "$state/ui/boot/shell.qml" ]]; then
+if [[ "$force" -eq 0 && -f "$state/ui.stamp" && ! -L "$state/ui.stamp" && -f "$state/ui/boot/shell.qml" && ! -L "$state/ui/boot/shell.qml" ]]; then
   if [[ "$(<"$state/ui.stamp")" == "$stamp" ]]; then
     exit 0
   fi
 fi
 
-install -dm700 "$state"
-if [[ -L "$state/refresh.lock" ]]; then
-  echo "flea-omadesign refresh: refusing symlinked lock $state/refresh.lock." >&2
+install -dm700 -- "$state"
+if [[ -L "$state" || ! -d "$state" ]]; then
+  echo "flea-omadesign refresh: refusing non-directory or symlinked state path $state." >&2
+  exit 1
+fi
+if [[ -L "$state/refresh.lock" || ( -e "$state/refresh.lock" && ! -f "$state/refresh.lock" ) ]]; then
+  echo "flea-omadesign refresh: refusing symlinked or non-regular lock $state/refresh.lock." >&2
   exit 1
 fi
 exec 9>"$state/refresh.lock"
 flock 9
 
 # Recover from an interrupted legacy migration if needed.
-if [[ ! -e "$state/ui" && ! -L "$state/ui" && -f "$state/ui.old/boot/shell.qml" ]]; then
-  mv -T "$state/ui.old" "$state/ui"
+if [[ ! -e "$state/ui" && ! -L "$state/ui" && -d "$state/ui.old" && ! -L "$state/ui.old" && -f "$state/ui.old/boot/shell.qml" && ! -L "$state/ui.old/boot/shell.qml" ]]; then
+  mv -T -- "$state/ui.old" "$state/ui"
 fi
 
-if [[ "$force" -eq 0 && -f "$state/ui.stamp" && ! -L "$state/ui.stamp" && -f "$state/ui/boot/shell.qml" ]]; then
+if [[ "$force" -eq 0 && -f "$state/ui.stamp" && ! -L "$state/ui.stamp" && -f "$state/ui/boot/shell.qml" && ! -L "$state/ui/boot/shell.qml" ]]; then
   if [[ "$(<"$state/ui.stamp")" == "$stamp" ]]; then
     exit 0
   fi
 fi
 
+if [[ -L "$state/ui.stamp" || ( -e "$state/ui.stamp" && ! -f "$state/ui.stamp" ) ]]; then
+  echo "flea-omadesign refresh: refusing symlinked or non-regular stamp $state/ui.stamp." >&2
+  exit 1
+fi
+
 resolve_node() {
-  if [[ -x /usr/bin/node ]]; then
+  if [[ -f /usr/bin/node && -x /usr/bin/node ]]; then
     printf '%s' /usr/bin/node
     return 0
   fi
-  if [[ -x /usr/local/bin/node ]]; then
+  if [[ -f /usr/local/bin/node && -x /usr/local/bin/node ]]; then
     printf '%s' /usr/local/bin/node
     return 0
   fi
   local found=""
-  if found=$(command -v node 2>/dev/null) && [[ -n "$found" && -x "$found" ]]; then
+  if found=$(type -P node 2>/dev/null) && [[ -n "$found" && -f "$found" && -x "$found" ]]; then
     printf '%s' "$found"
     return 0
   fi
   if [[ -f "$state/node.path" && ! -L "$state/node.path" ]]; then
     local saved=""
     IFS= read -r saved < "$state/node.path" || saved=""
-    if [[ -n "$saved" && "$saved" == /* && "$saved" != *$'\n'* && -x "$saved" ]]; then
+    if [[ -n "$saved" && "$saved" == /* && "$saved" != *$'\n'* && "$saved" != *$'\r'* ]] && ! has_dotdot "$saved" && [[ -f "$saved" && -x "$saved" ]]; then
       printf '%s' "$saved"
       return 0
     fi
@@ -166,10 +209,10 @@ resolve_node() {
   local candidate
   for candidate in \
     "$data/mise/shims/node" \
-    "${HOME%/}/.local/share/mise/shims/node" \
-    "${HOME%/}/.volta/bin/node" \
-    "${HOME%/}/.asdf/shims/node"; do
-    if [[ -x "$candidate" ]]; then
+    "$home_dir/.local/share/mise/shims/node" \
+    "$home_dir/.volta/bin/node" \
+    "$home_dir/.asdf/shims/node"; do
+    if [[ -f "$candidate" && -x "$candidate" ]]; then
       printf '%s' "$candidate"
       return 0
     fi
@@ -183,55 +226,88 @@ if ! node_bin=$(resolve_node); then
 fi
 
 stage=""
-link_tmp="$state/ui.link.tmp"
-stamp_tmp="$state/ui.stamp.tmp"
+link_dir=""
+stamp_tmp=""
 moved_old=0
 installed_new=0
+cleanup_done=0
 
 cleanup() {
-  rm -f -- "$link_tmp" "$stamp_tmp"
-  if [[ -n "$stage" && -e "$stage" ]]; then
-    rm -rf -- "$stage"
+  local rc=$?
+  if (( cleanup_done == 1 )); then
+    return "$rc"
   fi
-  if [[ "$moved_old" -eq 1 && "$installed_new" -eq 0 && ! -e "$state/ui" && ! -L "$state/ui" && -d "$state/ui.old" ]]; then
-    mv -T "$state/ui.old" "$state/ui" 2>/dev/null || true
+  cleanup_done=1
+  set +e
+  if [[ -n "$stamp_tmp" ]]; then
+    rm -f -- "$stamp_tmp"
   fi
+  if [[ -n "$link_dir" && ! -L "$link_dir" && -d "$link_dir" ]]; then
+    rm -rf -- "$link_dir"
+  fi
+  if [[ -n "$stage" && ! -L "$stage" && -d "$stage" ]]; then
+    if [[ "$(readlink -- "$state/ui" 2>/dev/null || true)" != "$(basename -- "$stage")/ui" ]]; then
+      rm -rf -- "$stage"
+    fi
+  fi
+  if [[ "$moved_old" -eq 1 && "$installed_new" -eq 0 && ! -e "$state/ui" && ! -L "$state/ui" && -d "$state/ui.old" && ! -L "$state/ui.old" ]]; then
+    mv -T -- "$state/ui.old" "$state/ui" 2>/dev/null || true
+  fi
+  return "$rc"
+}
+on_signal() {
+  local sig_rc="$1"
+  trap - INT TERM HUP
+  cleanup
+  exit "$sig_rc"
 }
 trap cleanup EXIT
+trap 'on_signal 130' INT
+trap 'on_signal 143' TERM
+trap 'on_signal 129' HUP
 
-stage=$(mktemp -d "$state/ui.stage.XXXXXX")
+stage=$(mktemp -d -- "$state/ui.stage.XXXXXX")
 rc=0
 "$node_bin" "$root/scripts/overlay.mjs" "$flea_package_ui" "$stage/ui" "$root" 9>&- || rc=$?
 if [[ "$rc" -ne 0 ]]; then
   exit "$rc"
 fi
-if [[ ! -f "$stage/ui/boot/shell.qml" ]]; then
+if [[ ! -f "$stage/ui/boot/shell.qml" || -L "$stage/ui/boot/shell.qml" ]]; then
   echo 'flea-omadesign refresh: generated UI is missing boot/shell.qml.' >&2
   exit 1
 fi
 
 stage_name=$(basename -- "$stage")
-rm -f -- "$link_tmp"
-ln -sfn "$stage_name/ui" "$link_tmp"
+link_dir=$(mktemp -d -- "$state/.ui.link.XXXXXX")
+ln -s -- "$stage_name/ui" "$link_dir/ui"
 
 if [[ -d "$state/ui" && ! -L "$state/ui" ]]; then
   rm -rf -- "$state/ui.old"
-  mv -T "$state/ui" "$state/ui.old"
+  mv -T -- "$state/ui" "$state/ui.old"
   moved_old=1
 fi
 
-mv -Tf "$link_tmp" "$state/ui"
+mv -Tf -- "$link_dir/ui" "$state/ui"
 installed_new=1
 active_stage="$stage_name"
 stage=""
+rmdir -- "$link_dir" 2>/dev/null || true
+link_dir=""
 
+stamp_tmp=$(mktemp -- "$state/.ui.stamp.XXXXXX")
 printf '%s\n' "$stamp" > "$stamp_tmp"
-mv -f "$stamp_tmp" "$state/ui.stamp"
+chmod 0600 -- "$stamp_tmp"
+mv -Tf -- "$stamp_tmp" "$state/ui.stamp"
+stamp_tmp=""
 
 rm -rf -- "$state/ui.old"
 for old_stage in "$state"/ui.stage.*; do
   [[ -e "$old_stage" || -L "$old_stage" ]] || continue
   if [[ "$(basename -- "$old_stage")" != "$active_stage" ]]; then
-    rm -rf -- "$old_stage"
+    if [[ -L "$old_stage" ]]; then
+      rm -f -- "$old_stage"
+    else
+      rm -rf -- "$old_stage"
+    fi
   fi
 done

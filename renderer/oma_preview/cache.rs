@@ -9,7 +9,7 @@ use std::fmt;
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, BufReader, Read};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 pub const RENDERER_VERSION: &str = "0.2.0";
@@ -28,6 +28,9 @@ pub const MAX_SYSTEM_FONT_BYTES: u64 = 64 * 1024 * 1024;
 pub const MAX_SYSTEM_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
 
 const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
+const MAX_UNIQUE_FONTS: usize = 4096;
+const MAX_MANIFEST_CANVAS_SIDE: f64 = 32768.0;
+const MAX_MANIFEST_DURATION_SECS: f64 = 600.0;
 const LRU_TOUCH_INTERVAL_SECS: u64 = 60;
 const TRIM_GRACE_SECS: u64 = 5;
 const STREAM_BUF_BYTES: usize = 64 * 1024;
@@ -127,11 +130,23 @@ fn root_from(
 
 fn valid_abs_dir(value: Option<OsString>) -> Option<PathBuf> {
     let raw = value?;
-    if raw.is_empty() {
+    let bytes = raw.as_encoded_bytes();
+    if bytes.is_empty() || bytes.contains(&0) || bytes.contains(&b'\n') || bytes.contains(&b'\r') {
         return None;
     }
     let path = PathBuf::from(raw);
-    path.is_absolute().then_some(path)
+    if !path.is_absolute() {
+        return None;
+    }
+    let mut has_normal = false;
+    for comp in path.components() {
+        match comp {
+            Component::ParentDir => return None,
+            Component::Normal(_) => has_normal = true,
+            _ => {}
+        }
+    }
+    has_normal.then_some(path)
 }
 
 /// Remove orphaned `.part` files belonging strictly to `mode_tag`.
@@ -514,11 +529,21 @@ impl<'de> Visitor<'de> for FontValueVisitor<'_> {
         f.write_str("a font value or nested JSON")
     }
     fn visit_str<E: de::Error>(self, v: &str) -> Result<(), E> {
-        self.fonts.insert(v.to_owned());
+        if !self.fonts.contains(v) {
+            if self.fonts.len() >= MAX_UNIQUE_FONTS {
+                return Err(E::custom("document references too many unique fonts"));
+            }
+            self.fonts.insert(v.to_owned());
+        }
         Ok(())
     }
     fn visit_string<E: de::Error>(self, v: String) -> Result<(), E> {
-        self.fonts.insert(v);
+        if !self.fonts.contains(&v) {
+            if self.fonts.len() >= MAX_UNIQUE_FONTS {
+                return Err(E::custom("document references too many unique fonts"));
+            }
+            self.fonts.insert(v);
+        }
         Ok(())
     }
     fn visit_bool<E: de::Error>(self, _: bool) -> Result<(), E> {
@@ -780,7 +805,11 @@ fn hash_archived_fonts(
         if has_omatype {
             let meta = omatype_meta
                 .map_err(|e| format!("Could not inspect {}: {e}", omatype_path.display()))?;
-            if meta.file_type().is_symlink() || !meta.is_file() || meta.uid() != uid {
+            if meta.file_type().is_symlink()
+                || !meta.is_file()
+                || meta.uid() != uid
+                || meta.mode() & 0o002 != 0
+            {
                 return Err("Untrusted or symlinked .omatype marker is not supported".into());
             }
         }
@@ -794,12 +823,20 @@ fn hash_archived_fonts(
 
         let brand_meta = omabrand_meta
             .map_err(|e| format!("Could not inspect {}: {e}", omabrand_path.display()))?;
-        if brand_meta.file_type().is_symlink() || !brand_meta.is_dir() || brand_meta.uid() != uid {
+        if brand_meta.file_type().is_symlink()
+            || !brand_meta.is_dir()
+            || brand_meta.uid() != uid
+            || brand_meta.mode() & 0o002 != 0
+        {
             return Err("Untrusted or symlinked .omabrand directory is not supported".into());
         }
         let dir_meta =
             fonts_meta.map_err(|e| format!("Could not inspect {}: {e}", fonts_path.display()))?;
-        if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() || dir_meta.uid() != uid {
+        if dir_meta.file_type().is_symlink()
+            || !dir_meta.is_dir()
+            || dir_meta.uid() != uid
+            || dir_meta.mode() & 0o002 != 0
+        {
             return Err("Untrusted or symlinked .omabrand/fonts directory is not supported".into());
         }
 
@@ -812,6 +849,7 @@ fn hash_archived_fonts(
             &fonts_path,
             digest,
             0,
+            uid,
             &mut font_count,
             &mut entry_count,
             &mut total_bytes,
@@ -829,6 +867,7 @@ fn directory_hash(
     path: &Path,
     digest: &mut Sha256,
     depth: u32,
+    uid: u32,
     font_count: &mut usize,
     entry_count: &mut usize,
     total_bytes: &mut u64,
@@ -837,29 +876,36 @@ fn directory_hash(
     if depth > limits.max_font_depth {
         return Err("Archived font folders are nested too deeply".into());
     }
-    let mut entries: Vec<PathBuf> = fs::read_dir(path)
+    let mut entries: Vec<PathBuf> = Vec::new();
+    for entry in fs::read_dir(path)
         .map_err(|e| format!("Could not read font folder {}: {e}", path.display()))?
-        .map(|entry| entry.map(|e| e.path()))
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| {
+    {
+        let entry = entry.map_err(|e| {
             format!(
                 "Could not read font folder entry in {}: {e}",
                 path.display()
             )
         })?;
-    entries.sort();
-
-    for entry in entries {
         *entry_count += 1;
         if *entry_count > limits.max_archived_entries {
             return Err("Archived .omabrand/fonts contains too many entries".into());
         }
+        entries.push(entry.path());
+    }
+    entries.sort();
+
+    for entry in entries {
         let lmeta = fs::symlink_metadata(&entry)
             .map_err(|e| format!("Could not inspect {}: {e}", entry.display()))?;
         if lmeta.file_type().is_symlink() {
             return Err("Symlinked font files or folders are not supported".into());
         }
         if lmeta.is_dir() {
+            if lmeta.uid() != uid || lmeta.mode() & 0o002 != 0 {
+                return Err(
+                    "Untrusted or world-writable .omabrand/fonts folder is not supported".into(),
+                );
+            }
             let rel = entry.strip_prefix(base).unwrap_or(&entry);
             feed_bytes(digest, b"adir:", rel.as_os_str().as_encoded_bytes());
             directory_hash(
@@ -867,6 +913,7 @@ fn directory_hash(
                 &entry,
                 digest,
                 depth + 1,
+                uid,
                 font_count,
                 entry_count,
                 total_bytes,
@@ -879,6 +926,9 @@ fn directory_hash(
         }
         if !has_archived_font_ext(&entry) {
             continue;
+        }
+        if lmeta.uid() != uid || lmeta.mode() & 0o002 != 0 {
+            return Err("Untrusted or world-writable archived font is not supported".into());
         }
         *font_count += 1;
         if *font_count > limits.max_archived_fonts {
@@ -933,10 +983,15 @@ pub fn answer(root: &Path, key: &str, manifest: &Path) -> Option<String> {
     let _looped = obj.get("looped")?.as_bool()?;
     if !width.is_finite()
         || width <= 0.0
+        || width > MAX_MANIFEST_CANVAS_SIDE
         || !height.is_finite()
         || height <= 0.0
+        || height > MAX_MANIFEST_CANVAS_SIDE
         || !duration.is_finite()
         || duration < 0.0
+        || duration > MAX_MANIFEST_DURATION_SECS
+        || (kind == "static" && duration != 0.0)
+        || (kind == "motion" && duration <= 0.0)
         || !fps.is_finite()
         || !(1.0..=30.0).contains(&fps)
     {
@@ -1085,6 +1140,17 @@ mod tests {
         // Empty XDG_CACHE_HOME + relative HOME fails.
         assert!(root_from(Some(OsString::from("")), Some(OsString::from("rel")), uid).is_err());
 
+        // Root, parent-traversal, and newline paths are rejected.
+        assert!(root_from(Some(OsString::from("/")), Some(OsString::from("/")), uid).is_err());
+        assert!(
+            root_from(
+                Some(OsString::from("/tmp/..")),
+                Some(OsString::from("/tmp\nbad")),
+                uid
+            )
+            .is_err()
+        );
+
         // Absolute XDG_CACHE_HOME is honored.
         let custom = dir.0.join("xdg");
         let r2 = root_from(Some(custom.as_os_str().to_os_string()), None, uid).unwrap();
@@ -1226,6 +1292,76 @@ mod tests {
         assert!(inspect_and_hash(&ww_doc, "preview", 1280, &[], uid, Limits::default()).is_err());
         fs::set_permissions(&ww, fs::Permissions::from_mode(0o700)).unwrap();
 
+        // World-writable .omabrand, .omabrand/fonts, nested subdir, and font file rejected under 0o700 project root.
+        let ww_inner = dir.0.join("ww-inner");
+        fs::create_dir_all(ww_inner.join(".omabrand/fonts/sub")).unwrap();
+        let ww_inner_doc = ww_inner.join("w.oma");
+        fs::write(
+            &ww_inner_doc,
+            r#"{"version":5,"doc":{"font":"omatype:abcd"}}"#,
+        )
+        .unwrap();
+        let ww_font = ww_inner.join(".omabrand/fonts/sub/a.ttf");
+        fs::write(&ww_font, b"font").unwrap();
+        fs::set_permissions(&ww_font, fs::Permissions::from_mode(0o666)).unwrap();
+        assert!(
+            inspect_and_hash(&ww_inner_doc, "preview", 1280, &[], uid, Limits::default()).is_err()
+        );
+        fs::set_permissions(&ww_font, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::set_permissions(
+            ww_inner.join(".omabrand/fonts/sub"),
+            fs::Permissions::from_mode(0o777),
+        )
+        .unwrap();
+        assert!(
+            inspect_and_hash(&ww_inner_doc, "preview", 1280, &[], uid, Limits::default()).is_err()
+        );
+        fs::set_permissions(
+            ww_inner.join(".omabrand/fonts/sub"),
+            fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+        fs::set_permissions(
+            ww_inner.join(".omabrand/fonts"),
+            fs::Permissions::from_mode(0o777),
+        )
+        .unwrap();
+        assert!(
+            inspect_and_hash(&ww_inner_doc, "preview", 1280, &[], uid, Limits::default()).is_err()
+        );
+        fs::set_permissions(
+            ww_inner.join(".omabrand/fonts"),
+            fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+        fs::set_permissions(
+            ww_inner.join(".omabrand"),
+            fs::Permissions::from_mode(0o777),
+        )
+        .unwrap();
+        assert!(
+            inspect_and_hash(&ww_inner_doc, "preview", 1280, &[], uid, Limits::default()).is_err()
+        );
+        fs::set_permissions(
+            ww_inner.join(".omabrand"),
+            fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+
+        // Streaming max_archived_entries limit rejects directories with excess entries.
+        let many_dir = dir.0.join("many-entries");
+        fs::create_dir_all(many_dir.join(".omabrand/fonts")).unwrap();
+        let many_doc = many_dir.join("m.oma");
+        fs::write(&many_doc, r#"{"version":5,"doc":{"font":"omatype:abcd"}}"#).unwrap();
+        for i in 0..4 {
+            fs::write(many_dir.join(format!(".omabrand/fonts/f{i}.txt")), b"x").unwrap();
+        }
+        let tight_entries = Limits {
+            max_archived_entries: 3,
+            ..Limits::default()
+        };
+        assert!(inspect_and_hash(&many_doc, "preview", 1280, &[], uid, tight_entries).is_err());
+
         // Symlinked .omabrand/fonts is rejected.
         let sym_proj = dir.0.join("symproj");
         fs::create_dir_all(sym_proj.join(".omabrand")).unwrap();
@@ -1303,6 +1439,29 @@ mod tests {
         // Font exceeding per-font system cap -> Err.
         fs::write(&real_font, vec![b'H'; 900]).unwrap();
         assert!(inspect_and_hash(&doc, "preview", 1280, &[allowed], uid, tight).is_err());
+
+        // MAX_UNIQUE_FONTS (4096) cap rejects excessive unique fonts, while >4096 duplicates succeed.
+        let dup_runs: Vec<_> = (0..4100)
+            .map(|_| serde_json::json!({"font": "/nonexistent/dup.ttf"}))
+            .collect();
+        let dup_doc = dir.0.join("dup-fonts.oma");
+        fs::write(
+            &dup_doc,
+            serde_json::json!({"doc": {"runs": dup_runs}}).to_string(),
+        )
+        .unwrap();
+        assert!(inspect_and_hash(&dup_doc, "preview", 1280, &[], uid, Limits::default()).is_ok());
+
+        let uniq_runs: Vec<_> = (0..4097)
+            .map(|i| serde_json::json!({"font": format!("/nonexistent/f{i}.ttf")}))
+            .collect();
+        let uniq_doc = dir.0.join("uniq-fonts.oma");
+        fs::write(
+            &uniq_doc,
+            serde_json::json!({"doc": {"runs": uniq_runs}}).to_string(),
+        )
+        .unwrap();
+        assert!(inspect_and_hash(&uniq_doc, "preview", 1280, &[], uid, Limits::default()).is_err());
     }
 
     #[test]
@@ -1327,14 +1486,34 @@ mod tests {
         fs::write(&manifest, &valid).unwrap();
         assert_eq!(answer(root, key, &manifest), Some(valid));
 
-        // Null fps (legacy NaN bug) rejected.
-        let bad_fps = serde_json::json!({
-            "file": png, "kind": "motion", "width": 100.0, "height": 100.0,
-            "duration": 2.0, "looped": true, "fps": null
-        })
-        .to_string();
-        fs::write(&manifest, &bad_fps).unwrap();
-        assert!(answer(root, key, &manifest).is_none());
+        // Null fps (legacy NaN bug) and out-of-range/inconsistent manifest fields rejected.
+        let mp4 = root.join(format!("{key}.mp4"));
+        fs::write(&mp4, b"mp4").unwrap();
+        for bad_manifest in [
+            serde_json::json!({
+                "file": mp4, "kind": "motion", "width": 100.0, "height": 100.0,
+                "duration": 2.0, "looped": true, "fps": null
+            }),
+            serde_json::json!({
+                "file": png, "kind": "static", "width": 32769.0, "height": 100.0,
+                "duration": 0.0, "looped": false, "fps": 30.0
+            }),
+            serde_json::json!({
+                "file": png, "kind": "static", "width": 100.0, "height": 100.0,
+                "duration": 1.0, "looped": false, "fps": 30.0
+            }),
+            serde_json::json!({
+                "file": mp4, "kind": "motion", "width": 100.0, "height": 100.0,
+                "duration": 0.0, "looped": false, "fps": 30.0
+            }),
+            serde_json::json!({
+                "file": mp4, "kind": "motion", "width": 100.0, "height": 100.0,
+                "duration": 601.0, "looped": false, "fps": 30.0
+            }),
+        ] {
+            fs::write(&manifest, bad_manifest.to_string()).unwrap();
+            assert!(answer(root, key, &manifest).is_none());
+        }
 
         // Out-of-root path rejected.
         let outside = root.join("..").join("evil.png");

@@ -1,9 +1,15 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
 const file = process.argv[2];
 if (!file) {
   throw new Error('Pass the target Ipc.qml file path.');
+}
+
+const targetStat = fs.lstatSync(file);
+if (targetStat.isSymbolicLink() || !targetStat.isFile()) {
+  throw new Error(`Refusing symlinked or non-regular target file: ${file}`);
 }
 
 function countOccurrences(text, needle) {
@@ -60,9 +66,34 @@ const injected = `
 ${anchor}`;
 
 const updated = text.replace(anchor, () => injected);
-const tmp = path.join(path.dirname(file), `.${path.basename(file)}.${process.pid}.tmp`);
+const dir = path.dirname(file);
+const base = path.basename(file);
+const flags = fs.constants.O_WRONLY
+  | fs.constants.O_CREAT
+  | fs.constants.O_EXCL
+  | (fs.constants.O_NOFOLLOW ?? 0);
+let tmp = null;
+let fd = null;
+for (let attempt = 0; attempt < 8; attempt++) {
+  const candidate = path.join(dir, `.${base}.${process.pid}.${crypto.randomBytes(12).toString('hex')}.tmp`);
+  try {
+    fd = fs.openSync(candidate, flags, 0o644);
+    tmp = candidate;
+    break;
+  } catch (err) {
+    if (err.code === 'EEXIST') continue;
+    throw err;
+  }
+}
+if (fd === null || tmp === null) {
+  throw new Error(`Could not allocate unique temporary file for ${base}`);
+}
 try {
-  fs.writeFileSync(tmp, updated, { mode: 0o644 });
+  try {
+    fs.writeFileSync(fd, updated);
+  } finally {
+    fs.closeSync(fd);
+  }
   fs.renameSync(tmp, file);
 } catch (err) {
   try { fs.unlinkSync(tmp); } catch {}

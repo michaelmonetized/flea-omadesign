@@ -46,7 +46,7 @@ Item {
         && typeof render.answer.fps === "number"
         && Number.isFinite(render.answer.fps)
         && render.answer.fps > 0)
-        ? Math.floor(position * render.answer.fps / 1000)
+        ? Math.max(0, Math.floor(position * render.answer.fps / 1000))
         : 0
     readonly property string renderedFile: render.file
     readonly property string dimensionSummary: {

@@ -6,8 +6,10 @@ mod cache;
 use image::{DynamicImage, ImageFormat, RgbaImage, imageops::FilterType};
 use omadesign::{compositor, document::Document, project};
 use serde_json::json;
+use std::collections::hash_map::RandomState;
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions, TryLockError};
+use std::hash::BuildHasher;
 use std::io::{self, BufWriter, Cursor, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
@@ -90,7 +92,8 @@ impl TempFile {
         let pid = std::process::id();
         for _ in 0..64 {
             let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-            let path = dir.join(format!("{prefix}.{pid}.{seq}.{ext}"));
+            let nonce = RandomState::new().hash_one((pid, seq));
+            let path = dir.join(format!("{prefix}.{pid}.{seq}.{nonce:016x}.{ext}"));
             match OpenOptions::new()
                 .write(true)
                 .create_new(true)
@@ -308,6 +311,9 @@ fn ensure_distinct_output(
     input_id: (u64, u64),
     output: &Path,
 ) -> Result<bool, String> {
+    if output.as_os_str().as_encoded_bytes().ends_with(b"/") {
+        return Err("The output path must be a regular file".into());
+    }
     let file_name = output
         .file_name()
         .ok_or("The output path must include a file name")?;
@@ -428,11 +434,16 @@ fn run_thumbnail(input: &Path, output: &Path, edge: u32) -> Result<(), String> {
 }
 
 fn open_lock_file(path: &Path) -> Result<File, String> {
-    if let Ok(meta) = fs::symlink_metadata(path)
-        && (meta.file_type().is_symlink() || !meta.file_type().is_file())
-    {
-        return Err(format!("Refusing unsafe lock path {}", path.display()));
-    }
+    let pre_id = match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                return Err(format!("Refusing unsafe lock path {}", path.display()));
+            }
+            Some((meta.dev(), meta.ino()))
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(format!("Could not inspect lock {}: {e}", path.display())),
+    };
     let file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -443,8 +454,15 @@ fn open_lock_file(path: &Path) -> Result<File, String> {
     let meta = file
         .metadata()
         .map_err(|e| format!("Could not inspect lock {}: {e}", path.display()))?;
-    if !meta.is_file() {
-        return Err(format!("Refusing non-regular lock path {}", path.display()));
+    let post = fs::symlink_metadata(path)
+        .map_err(|e| format!("Could not verify lock {}: {e}", path.display()))?;
+    if !meta.is_file()
+        || post.file_type().is_symlink()
+        || !post.file_type().is_file()
+        || (meta.dev(), meta.ino()) != (post.dev(), post.ino())
+        || pre_id.is_some_and(|id| id != (meta.dev(), meta.ino()))
+    {
+        return Err(format!("Refusing unsafe lock path {}", path.display()));
     }
     Ok(file)
 }
@@ -625,7 +643,14 @@ fn frame(doc: &Document, edge: u32, time: f32) -> Result<RgbaImage, String> {
     let pixmap = compositor::render_export_at(doc, scale, time, doc.transparent)?;
     let w = pixmap.width();
     let h = pixmap.height();
-    let mut raw = Vec::with_capacity((w as usize) * (h as usize) * 4);
+    if w == 0 || h == 0 {
+        return Err("Rendered frame has invalid zero dimensions".into());
+    }
+    let raw_len = (w as usize)
+        .checked_mul(h as usize)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or("Rendered frame dimensions overflow memory bounds")?;
+    let mut raw = Vec::with_capacity(raw_len);
     for px in pixmap.pixels() {
         let color = px.demultiply();
         raw.push(color.red());
@@ -653,7 +678,14 @@ fn still(doc: &Document, edge: u32, time: f32) -> Result<Vec<u8>, String> {
     }
     let w = pixmap.width();
     let h = pixmap.height();
-    let mut raw = Vec::with_capacity((w as usize) * (h as usize) * 4);
+    if w == 0 || h == 0 {
+        return Err("Rendered frame has invalid zero dimensions".into());
+    }
+    let raw_len = (w as usize)
+        .checked_mul(h as usize)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or("Rendered frame dimensions overflow memory bounds")?;
+    let mut raw = Vec::with_capacity(raw_len);
     for px in pixmap.pixels() {
         let color = px.demultiply();
         raw.push(color.red());
@@ -702,6 +734,13 @@ fn movie(doc: &Document, edge: u32, output: &Path) -> Result<(), String> {
     let first = frame(doc, edge, 0.0)?;
     let w = first.width();
     let h = first.height();
+    if w == 0 || h == 0 {
+        return Err("Motion frame has invalid zero dimensions".into());
+    }
+    let rgb_len = (w as usize)
+        .checked_mul(h as usize)
+        .and_then(|px| px.checked_mul(3))
+        .ok_or("Motion frame dimensions overflow memory bounds")?;
     let video_size = format!("{w}x{h}");
     let fps_str = fps.to_string();
 
@@ -759,7 +798,7 @@ fn movie(doc: &Document, edge: u32, output: &Path) -> Result<(), String> {
 
     let pipe = child.stdin.take().ok_or("The video encoder has no input")?;
     let mut writer = BufWriter::with_capacity(256 * 1024, pipe);
-    let mut rgb = vec![0u8; (w as usize) * (h as usize) * 3];
+    let mut rgb = vec![0u8; rgb_len];
 
     let render = (|| -> Result<(), String> {
         let mut first_opt = Some(first);
@@ -931,10 +970,23 @@ mod tests {
         assert!(write_thumbnail_output(&canon_in, in_id, &sym, b"png").is_err());
         assert_eq!(fs::read(&input).unwrap(), original);
 
-        // Directory output refused.
+        // Directory output and trailing-slash output refused.
         let subdir = dir.0.join("subdir");
         fs::create_dir(&subdir).unwrap();
         assert!(write_thumbnail_output(&canon_in, in_id, &subdir, b"png").is_err());
+        let trailing = PathBuf::from(format!("{}/", dir.0.join("trailing.png").display()));
+        assert!(write_thumbnail_output(&canon_in, in_id, &trailing, b"png").is_err());
+
+        // Lock-file helper enforces 0o600 regular file and refuses symlinks and directories.
+        let lock_path = dir.0.join("preview.lock");
+        let lock_file = open_lock_file(&lock_path).unwrap();
+        assert_eq!(lock_file.metadata().unwrap().mode() & 0o777, 0o600);
+        drop(lock_file);
+        assert!(open_lock_file(&lock_path).is_ok());
+        let sym_lock = dir.0.join("sym.lock");
+        symlink(&lock_path, &sym_lock).unwrap();
+        assert!(open_lock_file(&sym_lock).is_err());
+        assert!(open_lock_file(&subdir).is_err());
 
         // Atomic write for new file + atomic overwrite for existing file.
         let out = dir.0.join("out.png");

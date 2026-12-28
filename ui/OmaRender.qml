@@ -101,6 +101,11 @@ Item {
 
     function enqueueCurrent() {
         if (!root.enabled || root.path.length === 0) return
+        if (root.mode !== "preview" && root.mode !== "thumbnail-cached") {
+            releaseSlot()
+            root.error = "Unsupported preview mode."
+            return
+        }
         if (root.slotHeld) {
             if (root.slotMode === root.mode) {
                 launch()
@@ -242,7 +247,7 @@ Item {
                         && normalExit
                         && result
                         && typeof result.file === "string"
-                        && result.file.length > 0
+                        && result.file.indexOf("/") === 0
                         && (result.kind === "static" || result.kind === "motion")) {
                         root.answer = result
                         return

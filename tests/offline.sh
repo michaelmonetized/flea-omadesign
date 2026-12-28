@@ -64,7 +64,7 @@ if command -v xmllint >/dev/null 2>&1; then
 fi
 
 qmllint_qt6=""
-if [[ -x /usr/lib/qt6/bin/qmllint ]]; then
+if [[ -f /usr/lib/qt6/bin/qmllint && -x /usr/lib/qt6/bin/qmllint ]]; then
   qmllint_qt6=/usr/lib/qt6/bin/qmllint
 elif command -v qmllint6 >/dev/null 2>&1; then
   qmllint_qt6=$(command -v qmllint6)
@@ -196,6 +196,58 @@ assert.equal(ctx.queuedCount('preview'), 1);
 ctx.release('preview', p1);
 assert.deepEqual(pStarted, ['p1', 'p2']);
 ctx.release('preview', p2);
+assert.equal(ctx.activeCount('preview'), 0);
+
+// Prototype keys and invalid inputs must never crash, mutate lanes, or leak slots.
+for (const badMode of ['', null, undefined, 'toString', 'constructor', 'prototype', '__proto__']) {
+  assert.equal(ctx.activeCount(badMode), 0);
+  assert.equal(ctx.queuedCount(badMode), 0);
+  ctx.enqueue(badMode, ctx.nextToken(), () => { throw new Error('must not run'); });
+  ctx.release(badMode, 1);
+}
+assert.equal(ctx.activeCount('never-created-lane'), 0);
+assert.equal(ctx.queuedCount('never-created-lane'), 0);
+ctx.enqueue('preview', 0, () => { throw new Error('must not run'); });
+ctx.enqueue('preview', -5, () => { throw new Error('must not run'); });
+ctx.enqueue('preview', Number.NaN, () => { throw new Error('must not run'); });
+ctx.enqueue('preview', ctx.nextToken(), 'not-a-function');
+assert.equal(ctx.activeCount('preview'), 0);
+assert.equal(ctx.queuedCount('preview'), 0);
+
+// Re-entrant synchronous release across 200 queued jobs completes iteratively without nested callback re-entrancy.
+let burstDone = 0;
+let inCb = 0;
+let maxNesting = 0;
+const burstFirst = ctx.nextToken();
+ctx.enqueue('preview', burstFirst, () => {});
+for (let i = 0; i < 200; i++) {
+  const tok = ctx.nextToken();
+  ctx.enqueue('preview', tok, () => {
+    inCb++;
+    if (inCb > maxNesting) maxNesting = inCb;
+    burstDone++;
+    ctx.release('preview', tok);
+    inCb--;
+  });
+}
+assert.equal(ctx.queuedCount('preview'), 200);
+ctx.release('preview', burstFirst);
+assert.equal(burstDone, 200);
+assert.equal(maxNesting, 1, 're-entrant releases must stay iterative (no nested _pump callbacks)');
+assert.equal(ctx.activeCount('preview'), 0);
+assert.equal(ctx.queuedCount('preview'), 0);
+
+// Throwing startFn releases its slot, drains the next waiting job, and still propagates the error.
+const errTokens = [ctx.nextToken(), ctx.nextToken(), ctx.nextToken()];
+let afterThrowRan = false;
+ctx.enqueue('preview', errTokens[0], () => {});
+ctx.enqueue('preview', errTokens[1], () => { throw new Error('boom'); });
+ctx.enqueue('preview', errTokens[2], () => { afterThrowRan = true; });
+assert.throws(() => ctx.release('preview', errTokens[0]), /boom/);
+assert.equal(afterThrowRan, true);
+assert.equal(ctx.activeCount('preview'), 1);
+assert.equal(ctx.queuedCount('preview'), 0);
+ctx.release('preview', errTokens[2]);
 assert.equal(ctx.activeCount('preview'), 0);
 console.log('OmaQueue.js tests passed.');
 JS
@@ -366,13 +418,17 @@ assert.ok(qmldir.includes('PreviewOma 1.0 PreviewOma.qml'));
 assert.ok(!qmldir.includes('OmaQueue'), 'OmaQueue.js must not be truncated into qmldir');
 JS
 
-# Negative overlay.mjs checks: anchor mismatch and missing UI file must exit 2; existing dest must exit 1.
+# Ensure overlay.mjs left no orphaned atomic temp files in output directory.
+[[ -z "$(find "$out_ui" -name '.*.tmp' -print)" ]]
+
+# Negative overlay.mjs checks: anchor mismatch and missing UI file must exit 2 and leave no partial output; existing dest must exit 1.
 broken_ui="$tmp/broken-flea-ui"
 make_fake_flea_ui "$broken_ui"
 sed -i 's/isPdf/isDocument/' "$broken_ui/Preview.qml"
 rc=0
 "$node_bin" "$root/scripts/overlay.mjs" "$broken_ui" "$tmp/broken-out" "$root" 2>/dev/null || rc=$?
 [[ "$rc" -eq 2 ]]
+[[ ! -e "$tmp/broken-out" ]]
 
 missing_file_ui="$tmp/missing-file-ui"
 make_fake_flea_ui "$missing_file_ui"
@@ -380,6 +436,7 @@ rm -f "$missing_file_ui/PreviewColumn.qml"
 rc=0
 "$node_bin" "$root/scripts/overlay.mjs" "$missing_file_ui" "$tmp/missing-file-out" "$root" 2>/dev/null || rc=$?
 [[ "$rc" -eq 2 ]]
+[[ ! -e "$tmp/missing-file-out" ]]
 
 missing_js_dir_ui="$tmp/missing-js-dir-ui"
 make_fake_flea_ui "$missing_js_dir_ui"
@@ -387,8 +444,17 @@ rm -rf "$missing_js_dir_ui/js"
 rc=0
 "$node_bin" "$root/scripts/overlay.mjs" "$missing_js_dir_ui" "$tmp/missing-js-dir-out" "$root" 2>/dev/null || rc=$?
 [[ "$rc" -eq 2 ]]
+[[ ! -e "$tmp/missing-js-dir-out" ]]
 
-# Symlink-escape checks inside copied UI must fail with exit 1 without touching external targets.
+missing_shell_ui="$tmp/missing-shell-ui"
+make_fake_flea_ui "$missing_shell_ui"
+rm -f "$missing_shell_ui/boot/shell.qml"
+rc=0
+"$node_bin" "$root/scripts/overlay.mjs" "$missing_shell_ui" "$tmp/missing-shell-out" "$root" 2>/dev/null || rc=$?
+[[ "$rc" -eq 2 ]]
+[[ ! -e "$tmp/missing-shell-out" ]]
+
+# Symlink-escape & internal-symlink checks inside copied UI must fail with exit 1 without touching external targets or leaving partial output.
 escape_sentinel="$tmp/outside-sentinel.txt"
 printf 'UNTOUCHED\n' > "$escape_sentinel"
 symlink_file_ui="$tmp/symlink-file-ui"
@@ -398,6 +464,7 @@ ln -s "$escape_sentinel" "$symlink_file_ui/Preview.qml"
 rc=0
 "$node_bin" "$root/scripts/overlay.mjs" "$symlink_file_ui" "$tmp/symlink-file-out" "$root" 2>/dev/null || rc=$?
 [[ "$rc" -eq 1 ]]
+[[ ! -e "$tmp/symlink-file-out" ]]
 [[ "$(<"$escape_sentinel")" == "UNTOUCHED" ]]
 
 outside_js="$tmp/outside-js"
@@ -410,6 +477,26 @@ ln -s "$outside_js" "$symlink_dir_ui/js"
 rc=0
 "$node_bin" "$root/scripts/overlay.mjs" "$symlink_dir_ui" "$tmp/symlink-dir-out" "$root" 2>/dev/null || rc=$?
 [[ "$rc" -eq 1 ]]
+[[ ! -e "$tmp/symlink-dir-out" ]]
+
+internal_symlink_dir_ui="$tmp/internal-symlink-dir-ui"
+make_fake_flea_ui "$internal_symlink_dir_ui"
+mv "$internal_symlink_dir_ui/js" "$internal_symlink_dir_ui/js-real"
+ln -s "js-real" "$internal_symlink_dir_ui/js"
+rc=0
+"$node_bin" "$root/scripts/overlay.mjs" "$internal_symlink_dir_ui" "$tmp/internal-symlink-dir-out" "$root" 2>/dev/null || rc=$?
+[[ "$rc" -eq 1 ]]
+[[ ! -e "$tmp/internal-symlink-dir-out" ]]
+
+symlink_shell_ui="$tmp/symlink-shell-ui"
+make_fake_flea_ui "$symlink_shell_ui"
+rm -f "$symlink_shell_ui/boot/shell.qml"
+ln -s "$escape_sentinel" "$symlink_shell_ui/boot/shell.qml"
+rc=0
+"$node_bin" "$root/scripts/overlay.mjs" "$symlink_shell_ui" "$tmp/symlink-shell-out" "$root" 2>/dev/null || rc=$?
+[[ "$rc" -eq 1 ]]
+[[ ! -e "$tmp/symlink-shell-out" ]]
+[[ "$(<"$escape_sentinel")" == "UNTOUCHED" ]]
 
 symlink_asset_ui="$tmp/symlink-asset-ui"
 make_fake_flea_ui "$symlink_asset_ui"
@@ -417,21 +504,56 @@ ln -s "$escape_sentinel" "$symlink_asset_ui/OmaQueue.js"
 rc=0
 "$node_bin" "$root/scripts/overlay.mjs" "$symlink_asset_ui" "$tmp/symlink-asset-out" "$root" 2>/dev/null || rc=$?
 [[ "$rc" -eq 1 ]]
+[[ ! -e "$tmp/symlink-asset-out" ]]
 [[ "$(<"$escape_sentinel")" == "UNTOUCHED" ]]
+
+# readPluginAsset must refuse symlinked plugin files & symlinked plugin ui/ dir; overlap check must catch ..out.
+bad_plugin_file="$tmp/bad-plugin-file"
+mkdir -p "$bad_plugin_file/ui"
+cp "$root/ui/"* "$bad_plugin_file/ui/"
+rm -f "$bad_plugin_file/ui/OmaQueue.js"
+ln -s "$escape_sentinel" "$bad_plugin_file/ui/OmaQueue.js"
+rc=0
+"$node_bin" "$root/scripts/overlay.mjs" "$fake_ui" "$tmp/bad-plugin-file-out" "$bad_plugin_file" 2>/dev/null || rc=$?
+[[ "$rc" -eq 1 ]]
+[[ ! -e "$tmp/bad-plugin-file-out" ]]
+[[ "$(<"$escape_sentinel")" == "UNTOUCHED" ]]
+
+bad_plugin_dir="$tmp/bad-plugin-dir"
+mkdir -p "$bad_plugin_dir"
+ln -s "$root/ui" "$bad_plugin_dir/ui"
+rc=0
+"$node_bin" "$root/scripts/overlay.mjs" "$fake_ui" "$tmp/bad-plugin-dir-out" "$bad_plugin_dir" 2>/dev/null || rc=$?
+[[ "$rc" -eq 1 ]]
+[[ ! -e "$tmp/bad-plugin-dir-out" ]]
+
+overlap_plugin="$tmp/overlap-plugin"
+mkdir -p "$overlap_plugin/ui"
+cp "$root/ui/"* "$overlap_plugin/ui/"
+rc=0
+"$node_bin" "$root/scripts/overlay.mjs" "$fake_ui" "$overlap_plugin/..out" "$overlap_plugin" 2>/dev/null || rc=$?
+[[ "$rc" -eq 1 ]]
+[[ ! -e "$overlap_plugin/..out" ]]
 
 rc=0
 "$node_bin" "$root/scripts/overlay.mjs" "$fake_ui" "$out_ui" "$root" 2>/dev/null || rc=$?
 [[ "$rc" -eq 1 ]]
 
-# native-driver.mjs happy path on 0444 Ipc.qml + negative checks (missing & duplicate anchor).
+# native-driver.mjs happy path on 0444 Ipc.qml + negative checks (missing, duplicate anchor, and symlink target).
 "$node_bin" "$root/tests/native-driver.mjs" "$out_ui/Ipc.qml"
 grep -Fq 'target: "omaVerification"' "$out_ui/Ipc.qml"
 grep -Fq 'function omaPreviewState()' "$out_ui/Ipc.qml"
+[[ -z "$(find "$out_ui" -name '.*.tmp' -print)" ]]
 if "$node_bin" "$root/tests/native-driver.mjs" 2>/dev/null; then exit 1; fi
 printf 'Item {}\n' > "$tmp/bad-ipc.qml"
 if "$node_bin" "$root/tests/native-driver.mjs" "$tmp/bad-ipc.qml" 2>/dev/null; then exit 1; fi
 printf 'Item {\n    property var fleaWindow: null\n    property var fleaWindow: null\n}\n' > "$tmp/dup-ipc.qml"
 if "$node_bin" "$root/tests/native-driver.mjs" "$tmp/dup-ipc.qml" 2>/dev/null; then exit 1; fi
+cp "$fake_ui/Ipc.qml" "$tmp/ipc-real.qml"
+chmod 0644 "$tmp/ipc-real.qml"
+ln -s "$tmp/ipc-real.qml" "$tmp/ipc-link.qml"
+if "$node_bin" "$root/tests/native-driver.mjs" "$tmp/ipc-link.qml" 2>/dev/null; then exit 1; fi
+if grep -Fq 'omaVerification' "$tmp/ipc-real.qml"; then exit 1; fi
 echo 'overlay.mjs and native-driver.mjs tests passed.'
 
 echo '=== 4. project-fonts.mjs tests ==='
@@ -579,6 +701,76 @@ printf '[]' > "$ft_dir/clients.json"
 )
 for _ in {1..50}; do [[ -s "$ft_dir/custom.hit" ]] && break; sleep 0.05; done
 [[ $(<"$ft_dir/custom.hit") == "CUSTOM_FLEA_BIN" ]]
+[[ $(stat -c '%a' "$ft_dir/runtime/flea-toggle.lock") == "600" ]]
+
+# Symlinked XDG_RUNTIME_DIR, symlinked/directory lock file, and bad HOME fail closed.
+ln -s "$ft_dir/runtime" "$ft_dir/runtime-link"
+if (
+  unset FLEA_BIN FLEA_UI FLEA_SYSTEM_BIN FLEA_PACKAGE_UI OMA_PREVIEW_BIN WAYLAND_DISPLAY DISPLAY
+  export HOME="$ft_dir/home" XDG_DATA_HOME="$ft_dir/data" XDG_RUNTIME_DIR="$ft_dir/runtime-link" TEST_FT_DIR="$ft_dir"
+  export PATH="$ft_dir/bin:$PATH"
+  "$root/scripts/flea-toggle"
+) 2>/dev/null; then exit 1; fi
+
+mkdir -p "$ft_dir/runtime-bad"
+chmod 700 "$ft_dir/runtime-bad"
+ln -s "$escape_sentinel" "$ft_dir/runtime-bad/flea-toggle.lock"
+if (
+  unset FLEA_BIN FLEA_UI FLEA_SYSTEM_BIN FLEA_PACKAGE_UI OMA_PREVIEW_BIN WAYLAND_DISPLAY DISPLAY
+  export HOME="$ft_dir/home" XDG_DATA_HOME="$ft_dir/data" XDG_RUNTIME_DIR="$ft_dir/runtime-bad" TEST_FT_DIR="$ft_dir"
+  export PATH="$ft_dir/bin:$PATH"
+  "$root/scripts/flea-toggle"
+) 2>/dev/null; then exit 1; fi
+rm -f "$ft_dir/runtime-bad/flea-toggle.lock"
+mkdir -p "$ft_dir/runtime-bad/flea-toggle.lock"
+if (
+  unset FLEA_BIN FLEA_UI FLEA_SYSTEM_BIN FLEA_PACKAGE_UI OMA_PREVIEW_BIN WAYLAND_DISPLAY DISPLAY
+  export HOME="$ft_dir/home" XDG_DATA_HOME="$ft_dir/data" XDG_RUNTIME_DIR="$ft_dir/runtime-bad" TEST_FT_DIR="$ft_dir"
+  export PATH="$ft_dir/bin:$PATH"
+  "$root/scripts/flea-toggle"
+) 2>/dev/null; then exit 1; fi
+
+for bad_home in "/tmp/.." "///" "/." "/./" $'/tmp/bad\rhome'; do
+  if (
+    unset FLEA_BIN FLEA_UI FLEA_SYSTEM_BIN FLEA_PACKAGE_UI OMA_PREVIEW_BIN WAYLAND_DISPLAY DISPLAY
+    export HOME="$bad_home" XDG_DATA_HOME="$ft_dir/data" XDG_RUNTIME_DIR="$ft_dir/runtime" TEST_FT_DIR="$ft_dir"
+    export PATH="$ft_dir/bin:$PATH"
+    "$root/scripts/flea-toggle"
+  ) 2>/dev/null; then exit 1; fi
+done
+
+# Non-executable (0644) hyprctl on restricted PATH must be rejected by resolve_exec.
+mkdir -p "$ft_dir/noexec-bin"
+printf '#!/usr/bin/env bash\nexit 0\n' > "$ft_dir/noexec-bin/hyprctl"
+chmod 0644 "$ft_dir/noexec-bin/hyprctl"
+ln -sf "$(command -v jq)" "$ft_dir/noexec-bin/jq"
+ln -sf "$(command -v flock)" "$ft_dir/noexec-bin/flock"
+if (
+  unset FLEA_BIN FLEA_UI FLEA_SYSTEM_BIN FLEA_PACKAGE_UI OMA_PREVIEW_BIN WAYLAND_DISPLAY DISPLAY
+  export HOME="$ft_dir/home" XDG_DATA_HOME="$ft_dir/data" XDG_RUNTIME_DIR="$ft_dir/runtime" TEST_FT_DIR="$ft_dir"
+  export PATH="$ft_dir/noexec-bin"
+  /usr/bin/bash "$root/scripts/flea-toggle"
+) 2>"$ft_dir/noexec-dep.err"; then exit 1; fi
+grep -Fq "missing required tool 'hyprctl'" "$ft_dir/noexec-dep.err"
+
+# Directory FLEA_BIN is ignored cleanly (falls back to launcher) and CDPATH does not break flea-toggle.
+: > "$ft_dir/flea.pid"
+: > "$ft_dir/flea.args"
+mkdir -p "$ft_dir/dir-as-flea-bin"
+(
+  unset FLEA_UI FLEA_SYSTEM_BIN FLEA_PACKAGE_UI OMA_PREVIEW_BIN WAYLAND_DISPLAY DISPLAY
+  export HOME="$ft_dir/home" XDG_DATA_HOME="$ft_dir/data" XDG_RUNTIME_DIR="$ft_dir/runtime" TEST_FT_DIR="$ft_dir"
+  export FLEA_BIN="$ft_dir/dir-as-flea-bin" CDPATH="/tmp:/"
+  export PATH="$ft_dir/bin:$PATH"
+  "$root/scripts/flea-toggle" --version
+)
+for _ in {1..50}; do
+  [[ -s "$ft_dir/flea.pid" && -s "$ft_dir/flea.args" ]] && break
+  sleep 0.05
+done
+flea_fallback_pid=$(<"$ft_dir/flea.pid")
+bg_pids+=("$flea_fallback_pid")
+[[ $(<"$ft_dir/flea.args") == "--gui --version" ]]
 echo 'flea-toggle tests passed.'
 
 echo '=== 6. Sandboxed install.sh, refresh.sh, scripts/flea, and uninstall.sh lifecycle ==='
@@ -792,10 +984,138 @@ grep -Fqx 'dbus-update-activation-environment FLEA_UI=' "$sb/calls.log"
 grep -Fqx 'systemctl --user unset-environment FLEA_UI' "$sb/calls.log"
 rm -f "$sb/sys/flea-gui"
 run_sb "$root/scripts/uninstall.sh" >/dev/null 2>&1
+
+# 6j. Path validation (CDPATH, bad HOME/XDG, --prebuilt-bin), symlinked target refusal,
+#     atomic notified.stamp, and uninstall.sh .git symlink / temp cleanup guards.
+for bad_home in "/tmp/.." "///" "/." "/./" $'/tmp/bad\rhome'; do
+  for scr in "$root/scripts/install.sh" "$root/scripts/refresh.sh" "$root/scripts/flea" "$root/scripts/uninstall.sh"; do
+    rc=0
+    (
+      unset FLEA_BIN FLEA_UI OMA_PREVIEW_BIN WAYLAND_DISPLAY DISPLAY
+      export HOME="$bad_home" XDG_DATA_HOME="$sb/data" XDG_CONFIG_HOME="$sb/config" XDG_CACHE_HOME="$sb/cache"
+      export FLEA_SYSTEM_BIN="$sb/sys/flea" FLEA_PACKAGE_UI="$fake_ui" TEST_SB="$sb"
+      export PATH="$sb/shims:$PATH"
+      if [[ "$scr" == *"/install.sh" ]]; then
+        "$scr" --prebuilt-bin "$sb/sys/oma-preview" >/dev/null 2>"$sb/bad-home.err"
+      else
+        "$scr" >/dev/null 2>"$sb/bad-home.err"
+      fi
+    ) || rc=$?
+    [[ "$rc" -ne 0 ]]
+    grep -Fq 'HOME must be a valid absolute path' "$sb/bad-home.err"
+  done
+done
+
+# --prebuilt-bin refuses symlink, directory, non-executable file, '..' path, and duplicate option.
+ln -s "$sb/sys/oma-preview" "$sb/sys/oma-preview-link"
+printf '#!/usr/bin/env bash\nexit 0\n' > "$sb/sys/oma-preview-noexec"
+chmod 0644 "$sb/sys/oma-preview-noexec"
+for bad_pre in "$sb/sys/oma-preview-link" "$sb/sys" "$sb/sys/oma-preview-noexec" "$sb/sys/../sys/oma-preview"; do
+  rc=0
+  run_sb "$root/scripts/install.sh" --prebuilt-bin "$bad_pre" >/dev/null 2>&1 || rc=$?
+  [[ "$rc" -eq 1 ]]
+done
+rc=0
+run_sb "$root/scripts/install.sh" --prebuilt-bin "$sb/sys/oma-preview" --prebuilt-bin "$sb/sys/oma-preview" >/dev/null 2>&1 || rc=$?
+[[ "$rc" -eq 2 ]]
+
+# Bad XDG_DATA_HOME ('///' or '/tmp/..') falls back safely to $HOME/.local/share, and CDPATH is neutralized.
+(
+  unset FLEA_BIN FLEA_UI OMA_PREVIEW_BIN WAYLAND_DISPLAY DISPLAY
+  export HOME="$sb/home///" XDG_DATA_HOME="/tmp/.." XDG_CONFIG_HOME="///" XDG_CACHE_HOME="$sb/cache"
+  export CDPATH="/tmp:/"
+  export FLEA_SYSTEM_BIN="$sb/sys/flea" FLEA_PACKAGE_UI="$fake_ui" TEST_SB="$sb"
+  export PATH="$sb/shims:$PATH"
+  "$root/scripts/install.sh" --prebuilt-bin "$sb/sys/oma-preview" >/dev/null 2>&1
+)
+[[ -f "$sb/home/.local/share/flea-omadesign/ui/boot/shell.qml" ]]
+[[ -f "$sb/home/.config/environment.d/90-flea-omadesign.conf" ]]
+(
+  unset FLEA_BIN FLEA_UI OMA_PREVIEW_BIN WAYLAND_DISPLAY DISPLAY
+  export HOME="$sb/home///" XDG_DATA_HOME="/tmp/.." XDG_CONFIG_HOME="///" XDG_CACHE_HOME="$sb/cache"
+  export CDPATH="/tmp:/"
+  export FLEA_SYSTEM_BIN="$sb/sys/flea" FLEA_PACKAGE_UI="$fake_ui" TEST_SB="$sb"
+  export PATH="$sb/shims:$PATH"
+  "$root/scripts/uninstall.sh" >/dev/null 2>&1
+)
+[[ ! -e "$sb/home/.local/share/flea-omadesign" ]]
+
+# Symlinked target files must be refused without overwriting the external sentinel.
+sb_sentinel="$tmp/sb-sentinel.txt"
+printf 'SB_UNTOUCHED\n' > "$sb_sentinel"
+run_sb "$root/scripts/install.sh" --prebuilt-bin "$sb/sys/oma-preview" >/dev/null 2>&1
+for sym_target in \
+  "$sb/data/flea-omadesign/node.path" \
+  "$sb/data/thumbnailers/omadesign.thumbnailer" \
+  "$sb/config/environment.d/90-flea-omadesign.conf"; do
+  rm -f -- "$sym_target"
+  ln -s "$sb_sentinel" "$sym_target"
+  rc=0
+  run_sb "$root/scripts/install.sh" --prebuilt-bin "$sb/sys/oma-preview" >/dev/null 2>&1 || rc=$?
+  [[ "$rc" -eq 1 ]]
+  [[ "$(<"$sb_sentinel")" == "SB_UNTOUCHED" ]]
+  rm -f -- "$sym_target"
+done
+
+# Symlinked ui.stamp in refresh.sh must fail closed without touching sentinel.
+rm -f -- "$sb/data/flea-omadesign/ui.stamp"
+ln -s "$sb_sentinel" "$sb/data/flea-omadesign/ui.stamp"
+rc=0
+run_sb "$sb/data/flea-omadesign/plugin/scripts/refresh.sh" --force >/dev/null 2>&1 || rc=$?
+[[ "$rc" -eq 1 ]]
+[[ "$(<"$sb_sentinel")" == "SB_UNTOUCHED" ]]
+rm -f -- "$sb/data/flea-omadesign/ui.stamp"
+run_sb "$sb/data/flea-omadesign/plugin/scripts/refresh.sh" --force >/dev/null 2>&1
+
+# scripts/flea notification stamp refuses symlinked notified.stamp and writes atomically when regular.
+cat > "$sb/shims/notify-send" <<'EOF'
+#!/usr/bin/env bash
+printf 'notify-send %s\n' "$*" >> "$TEST_SB/notify.log"
+exit 0
+EOF
+chmod 0755 "$sb/shims/notify-send"
+ln -s "$sb_sentinel" "$sb/data/flea-omadesign/notified.stamp"
+ln -s "$sb/sys/flea" "$sb/sys/flea-symlink"
+: > "$sb/notify.log"
+(
+  unset FLEA_BIN FLEA_UI OMA_PREVIEW_BIN WAYLAND_DISPLAY
+  export DISPLAY=":99"
+  export HOME="$sb/home" XDG_DATA_HOME="$sb/data" XDG_CONFIG_HOME="$sb/config" XDG_CACHE_HOME="$sb/cache"
+  export FLEA_SYSTEM_BIN="$sb/sys/flea-symlink" FLEA_PACKAGE_UI="$broken_ui" TEST_SB="$sb"
+  export PATH="$sb/shims:$PATH"
+  "$sb/home/.local/bin/flea" 2>/dev/null
+)
+[[ -L "$sb/data/flea-omadesign/notified.stamp" ]]
+[[ "$(<"$sb_sentinel")" == "SB_UNTOUCHED" ]]
+grep -Fq 'Omadesign preview adapter needs update' "$sb/notify.log"
+rm -f -- "$sb/data/flea-omadesign/notified.stamp"
+(
+  unset FLEA_BIN FLEA_UI OMA_PREVIEW_BIN WAYLAND_DISPLAY
+  export DISPLAY=":99"
+  export HOME="$sb/home" XDG_DATA_HOME="$sb/data" XDG_CONFIG_HOME="$sb/config" XDG_CACHE_HOME="$sb/cache"
+  export FLEA_SYSTEM_BIN="$sb/sys/flea-symlink" FLEA_PACKAGE_UI="$broken_ui" TEST_SB="$sb"
+  export PATH="$sb/shims:$PATH"
+  "$sb/home/.local/bin/flea" 2>/dev/null
+)
+[[ -f "$sb/data/flea-omadesign/notified.stamp" && ! -L "$sb/data/flea-omadesign/notified.stamp" ]]
+[[ "$(<"$sb/data/flea-omadesign/notified.stamp")" == "$(stat -L -c '%Y:%s' -- "$sb/sys/flea")" ]]
+[[ -z "$(find "$sb/data/flea-omadesign" -name '.notified.stamp.*' -print)" ]]
+rm -f "$sb/sys/flea-symlink" "$sb/shims/notify-send"
+
+# uninstall.sh refuses dangling .git symlink inside $state and cleans leftover mktemp artifacts.
+ln -s "/nonexistent/git-dir" "$sb/data/flea-omadesign/.git"
+rc=0
+run_sb "$root/scripts/uninstall.sh" >/dev/null 2>&1 || rc=$?
+[[ "$rc" -eq 1 ]]
+rm -f -- "$sb/data/flea-omadesign/.git"
+touch "$sb/data/flea-omadesign/.ui.stamp.leftover" "$sb/data/flea-omadesign/.node.path.leftover" "$sb/data/flea-omadesign/.notified.stamp.leftover"
+mkdir -p "$sb/data/flea-omadesign/.ui.link.leftover" "$sb/data/flea-omadesign/.plugin.link.leftover"
+run_sb "$root/scripts/uninstall.sh" >/dev/null 2>&1
+[[ ! -e "$sb/data/flea-omadesign" ]]
 echo 'install.sh, refresh.sh, scripts/flea, and uninstall.sh lifecycle tests passed.'
 
 echo '=== 7. portal.c strict compile & mock D-Bus test suite ==='
-if command -v cc >/dev/null 2>&1 && pkg-config --exists gio-2.0; then
+if command -v cc >/dev/null 2>&1 && command -v pkg-config >/dev/null 2>&1 && pkg-config --exists gio-2.0; then
   portal_bin="$tmp/portal"
   # shellcheck disable=SC2046
   cc -Wall -Wextra -Werror "$root/tests/portal.c" $(pkg-config --cflags --libs gio-2.0) -o "$portal_bin"
@@ -804,8 +1124,8 @@ if command -v cc >/dev/null 2>&1 && pkg-config --exists gio-2.0; then
   rc=0; "$portal_bin" 2>/dev/null || rc=$?; [[ "$rc" -eq 2 ]]
   rc=0; "$portal_bin" a b c 2>/dev/null || rc=$?; [[ "$rc" -eq 2 ]]
 
-  if command -v dbus-run-session >/dev/null 2>&1 && python3 -c 'import gi; from gi.repository import Gio, GLib' 2>/dev/null; then
-    dbus-run-session -- python3 - "$portal_bin" <<'PY'
+  if command -v dbus-run-session >/dev/null 2>&1 && python3 -I -B -c 'import gi; gi.require_version("Gio", "2.0"); from gi.repository import Gio, GLib' 2>/dev/null; then
+    dbus-run-session -- python3 -I -B - "$portal_bin" <<'PY'
 import os, subprocess, sys, threading
 import gi
 gi.require_version('Gio', '2.0')
@@ -1182,6 +1502,208 @@ run_build_clean bash -- "$build_repo/scripts/build.sh" 2>"$tmp/build-ch.err" || 
 rm -rf -- "$build_repo/.build" "$build_repo/artifacts"
 [[ "$rc" -eq 1 ]]
 grep -Fq 'refusing non-directory path' "$tmp/build-ch.err"
+
+# 8k. Deferred optional probes (ecc92cb): Stage 1 (symlink) & Stage 2 (.gitleaksignore) fail fast
+#     under --strict BEFORE optional probes run (poison rustfmt shim must never execute).
+probe_bin="$tmp/ci-probe-bin"
+mkdir -p "$probe_bin"
+ln -s "$node_bin" "$probe_bin/node"
+if [[ -n "$real_gitleaks" ]]; then
+  ln -s "$real_gitleaks" "$probe_bin/gitleaks"
+else
+  ln -s "$ci_shims/gitleaks" "$probe_bin/gitleaks"
+fi
+for tool in bash git jq flock python3 dirname basename mktemp mkdir rm find env sort chmod cat tr sed grep; do
+  tool_path="$(command -v "$tool" 2>/dev/null || true)"
+  if [[ -n "$tool_path" ]]; then
+    ln -s "$tool_path" "$probe_bin/$tool"
+  fi
+done
+cat > "$probe_bin/rustfmt" <<EOF
+#!/usr/bin/env bash
+echo PROBED >> "$tmp/rustfmt-probed.log"
+exit 1
+EOF
+chmod 0755 "$probe_bin/rustfmt"
+
+: > "$tmp/rustfmt-probed.log"
+ln -s /etc/hostname "$ci_repo/docs/failfast-sym.txt"
+rc=0
+(
+  unset TMPDIR TMP TEMP FLEET_CI_REPO_DIR FLEET_CI_STRICT FLEET_CI_SKIP_GITLEAKS \
+    FLEET_CI_TEMP_CLONE _FLEA_OMADESIGN_CI_ACTIVE_REPO \
+    GITLEAKS_CONFIG GITLEAKS_CONFIG_TOML
+  export HOME="$no_gl_home"
+  export PATH="$probe_bin"
+  export FLEET_CI_REPO_DIR="$ci_repo"
+  "$probe_bin/bash" -- "$ci_repo/scripts/ci-local.sh" --strict
+) >"$tmp/ci-ff1.out" 2>"$tmp/ci-ff1.err" || rc=$?
+rm -f -- "$ci_repo/docs/failfast-sym.txt"
+[[ "$rc" -eq 1 ]]
+grep -Fq 'Symlinks are forbidden' "$tmp/ci-ff1.err"
+[[ ! -s "$tmp/rustfmt-probed.log" ]]
+
+: > "$tmp/rustfmt-probed.log"
+: > "$ci_repo/.gitleaksignore"
+rc=0
+(
+  unset TMPDIR TMP TEMP FLEET_CI_REPO_DIR FLEET_CI_STRICT FLEET_CI_SKIP_GITLEAKS \
+    FLEET_CI_TEMP_CLONE _FLEA_OMADESIGN_CI_ACTIVE_REPO \
+    GITLEAKS_CONFIG GITLEAKS_CONFIG_TOML
+  export HOME="$no_gl_home"
+  export PATH="$probe_bin"
+  export FLEET_CI_REPO_DIR="$ci_repo"
+  "$probe_bin/bash" -- "$ci_repo/scripts/ci-local.sh" --strict
+) >"$tmp/ci-ff2.out" 2>"$tmp/ci-ff2.err" || rc=$?
+rm -f -- "$ci_repo/.gitleaksignore"
+[[ "$rc" -eq 1 ]]
+grep -Fq '.gitleaksignore' "$tmp/ci-ff2.err"
+[[ ! -s "$tmp/rustfmt-probed.log" ]]
+
+# 8l. After Stage 1 & Stage 2 pass on a clean repo, --strict / FLEET_CI_STRICT=1 fails closed
+#     when an optional tool is broken (rustfmt shim exiting 1) or missing (xmllint absent).
+: > "$tmp/rustfmt-probed.log"
+rc=0
+(
+  unset TMPDIR TMP TEMP FLEET_CI_REPO_DIR FLEET_CI_STRICT FLEET_CI_SKIP_GITLEAKS \
+    FLEET_CI_TEMP_CLONE _FLEA_OMADESIGN_CI_ACTIVE_REPO \
+    GITLEAKS_CONFIG GITLEAKS_CONFIG_TOML
+  export HOME="$no_gl_home"
+  export PATH="$probe_bin"
+  export FLEET_CI_REPO_DIR="$ci_repo"
+  "$probe_bin/bash" -- "$ci_repo/scripts/ci-local.sh" --strict
+) >"$tmp/ci-strict-rf.out" 2>"$tmp/ci-strict-rf.err" || rc=$?
+[[ "$rc" -eq 1 ]]
+grep -Fq 'gitleaks override preflight OK' "$tmp/ci-strict-rf.out"
+grep -Fq 'Missing optional CI dependency (renderer/ formatting check) under --strict: rustfmt' "$tmp/ci-strict-rf.err"
+[[ -s "$tmp/rustfmt-probed.log" ]]
+
+cat > "$probe_bin/rustfmt" <<'EOF'
+#!/usr/bin/env bash
+if [[ "${1:-}" == "--version" ]]; then
+  echo "rustfmt 1.8.0-stub"
+  exit 0
+fi
+exit 0
+EOF
+chmod 0755 "$probe_bin/rustfmt"
+rc=0
+(
+  unset TMPDIR TMP TEMP FLEET_CI_REPO_DIR FLEET_CI_STRICT FLEET_CI_SKIP_GITLEAKS \
+    FLEET_CI_TEMP_CLONE _FLEA_OMADESIGN_CI_ACTIVE_REPO \
+    GITLEAKS_CONFIG GITLEAKS_CONFIG_TOML
+  export HOME="$no_gl_home"
+  export PATH="$probe_bin"
+  export FLEET_CI_REPO_DIR="$ci_repo"
+  export FLEET_CI_STRICT=1
+  "$probe_bin/bash" -- "$ci_repo/scripts/ci-local.sh"
+) >"$tmp/ci-strict-xml.out" 2>"$tmp/ci-strict-xml.err" || rc=$?
+[[ "$rc" -eq 1 ]]
+grep -Fq 'gitleaks override preflight OK' "$tmp/ci-strict-xml.out"
+grep -Fq 'Missing optional CI dependency (tests/offline.sh) under --strict: xmllint' "$tmp/ci-strict-xml.err"
+
+# 8m. Exported bash functions (gitleaks, env, find) are scrubbed at startup and cannot bypass checks.
+rc=0
+(
+  unset TMPDIR TMP TEMP FLEET_CI_REPO_DIR FLEET_CI_STRICT FLEET_CI_SKIP_GITLEAKS \
+    FLEET_CI_TEMP_CLONE _FLEA_OMADESIGN_CI_ACTIVE_REPO \
+    GITLEAKS_CONFIG GITLEAKS_CONFIG_TOML
+  export HOME="$no_gl_home"
+  export PATH="$no_gl_bin"
+  export FLEET_CI_REPO_DIR="$ci_repo"
+  gitleaks() { return 0; }
+  export -f gitleaks
+  "$no_gl_bin/bash" -- "$ci_repo/scripts/ci-local.sh"
+) >"$tmp/ci-fn-spoof.out" 2>"$tmp/ci-fn-spoof.err" || rc=$?
+[[ "$rc" -eq 1 ]]
+grep -Fq 'Required tool not found on PATH: gitleaks' "$tmp/ci-fn-spoof.err"
+
+ln -s /etc/hostname "$ci_repo/docs/fn-spoof-sym.txt"
+rc=0
+(
+  unset TMPDIR TMP TEMP FLEET_CI_REPO_DIR FLEET_CI_STRICT FLEET_CI_SKIP_GITLEAKS \
+    FLEET_CI_TEMP_CLONE _FLEA_OMADESIGN_CI_ACTIVE_REPO \
+    GITLEAKS_CONFIG GITLEAKS_CONFIG_TOML
+  export HOME="$ci_home"
+  export PATH="$ci_test_path"
+  export FLEET_CI_REPO_DIR="$ci_repo"
+  find() { return 0; }
+  env() { return 0; }
+  export -f find env
+  bash -- "$ci_repo/scripts/ci-local.sh"
+) >"$tmp/ci-fn-find.out" 2>"$tmp/ci-fn-find.err" || rc=$?
+rm -f -- "$ci_repo/docs/fn-spoof-sym.txt"
+[[ "$rc" -eq 1 ]]
+grep -Fq 'Symlinks are forbidden' "$tmp/ci-fn-find.err"
+
+# 8n. Non-executable (0644) binaries on PATH are rejected by resolve_exec (required and --strict optional).
+noexec_gl_bin="$tmp/ci-noexec-gl-bin"
+mkdir -p "$noexec_gl_bin"
+cp -P "$no_gl_bin/"* "$noexec_gl_bin/"
+printf '#!/usr/bin/env bash\nexit 0\n' > "$noexec_gl_bin/gitleaks"
+chmod 0644 "$noexec_gl_bin/gitleaks"
+rc=0
+(
+  unset TMPDIR TMP TEMP FLEET_CI_REPO_DIR FLEET_CI_STRICT FLEET_CI_SKIP_GITLEAKS \
+    FLEET_CI_TEMP_CLONE _FLEA_OMADESIGN_CI_ACTIVE_REPO \
+    GITLEAKS_CONFIG GITLEAKS_CONFIG_TOML
+  export HOME="$no_gl_home"
+  export PATH="$noexec_gl_bin"
+  export FLEET_CI_REPO_DIR="$ci_repo"
+  "$noexec_gl_bin/bash" -- "$ci_repo/scripts/ci-local.sh"
+) >"$tmp/ci-noexec-gl.out" 2>"$tmp/ci-noexec-gl.err" || rc=$?
+[[ "$rc" -eq 1 ]]
+grep -Fq 'Required tool not found on PATH: gitleaks' "$tmp/ci-noexec-gl.err"
+
+printf '#!/usr/bin/env bash\nexit 0\n' > "$probe_bin/xmllint"
+chmod 0644 "$probe_bin/xmllint"
+rc=0
+(
+  unset TMPDIR TMP TEMP FLEET_CI_REPO_DIR FLEET_CI_STRICT FLEET_CI_SKIP_GITLEAKS \
+    FLEET_CI_TEMP_CLONE _FLEA_OMADESIGN_CI_ACTIVE_REPO \
+    GITLEAKS_CONFIG GITLEAKS_CONFIG_TOML
+  export HOME="$no_gl_home"
+  export PATH="$probe_bin"
+  export FLEET_CI_REPO_DIR="$ci_repo"
+  "$probe_bin/bash" -- "$ci_repo/scripts/ci-local.sh" --strict
+) >"$tmp/ci-noexec-xml.out" 2>"$tmp/ci-noexec-xml.err" || rc=$?
+rm -f -- "$probe_bin/xmllint"
+[[ "$rc" -eq 1 ]]
+grep -Fq 'Missing optional CI dependency (tests/offline.sh) under --strict: xmllint' "$tmp/ci-noexec-xml.err"
+
+# 8o. Relative HOME fails closed and cannot prepend ./.local/bin in bootstrap_path.
+rc=0
+(
+  unset TMPDIR TMP TEMP FLEET_CI_REPO_DIR FLEET_CI_STRICT FLEET_CI_SKIP_GITLEAKS \
+    FLEET_CI_TEMP_CLONE _FLEA_OMADESIGN_CI_ACTIVE_REPO \
+    GITLEAKS_CONFIG GITLEAKS_CONFIG_TOML
+  export HOME="."
+  export PATH="$ci_test_path"
+  export FLEET_CI_REPO_DIR="$ci_repo"
+  bash -- "$ci_repo/scripts/ci-local.sh"
+) >"$tmp/ci-relhome.out" 2>"$tmp/ci-relhome.err" || rc=$?
+[[ "$rc" -eq 1 ]]
+grep -Fq 'HOME must be an absolute path' "$tmp/ci-relhome.err"
+
+# 8p. Broken node shim fails closed in Stage 3 (syntax checks) rather than silently passing.
+bad_node_bin="$tmp/ci-bad-node-bin"
+mkdir -p "$bad_node_bin"
+cp -P "$probe_bin/"* "$bad_node_bin/"
+rm -f "$bad_node_bin/node" "$bad_node_bin/rustfmt"
+printf '#!/usr/bin/env bash\nexit 42\n' > "$bad_node_bin/node"
+chmod 0755 "$bad_node_bin/node"
+rc=0
+(
+  unset TMPDIR TMP TEMP FLEET_CI_REPO_DIR FLEET_CI_STRICT FLEET_CI_SKIP_GITLEAKS \
+    FLEET_CI_TEMP_CLONE _FLEA_OMADESIGN_CI_ACTIVE_REPO \
+    GITLEAKS_CONFIG GITLEAKS_CONFIG_TOML
+  export HOME="$no_gl_home"
+  export PATH="$bad_node_bin"
+  export FLEET_CI_REPO_DIR="$ci_repo"
+  "$bad_node_bin/bash" -- "$ci_repo/scripts/ci-local.sh"
+) >"$tmp/ci-badnode.out" 2>"$tmp/ci-badnode.err" || rc=$?
+[[ "$rc" -eq 42 ]]
+grep -Fq '=== [ci-local] syntax checks (scripts/ and tests/) ===' "$tmp/ci-badnode.out"
 
 echo 'ci-local.sh and build.sh regression checks passed.'
 
