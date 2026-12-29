@@ -1705,6 +1705,574 @@ rc=0
 [[ "$rc" -eq 42 ]]
 grep -Fq '=== [ci-local] syntax checks (scripts/ and tests/) ===' "$tmp/ci-badnode.out"
 
+# 8q-8t. Adversarial fleet-ci cdd632c parity regressions:
+#        pre-set POSIXLY_CORRECT BASH_FUNC_* scrub (incl. exec), hostile
+#        SHELLOPTS/BASHOPTS/TMOUT/IFS/GLOBIGNORE/FUNCNEST, Bash 5.3 open-FD
+#        preserving unset BASH_XTRACEFD (2 & 1), closed stdin + SHELLOPTS=errexit,
+#        /usr/bin/env -0 residual smuggling guard, dynamic/archive env scrub,
+#        zero FD leaks, and hoisted colon/CR/LF/relative-PATH bootstrap_path() guard.
+sec6_dir="$tmp/ci-sec6"
+sec6_probe_cwd="$sec6_dir/probe-cwd"
+sec6_colon_left="$sec6_dir/colon-left"
+sec6_colon_right="$sec6_dir/colon-right"
+sec6_colon_home="${sec6_colon_left}:${sec6_colon_right}"
+sec6_hijack_log="$sec6_dir/hijack.log"
+sec6_probe_ran="$sec6_dir/stage5-probe.ran"
+sec6_out="$sec6_dir/out"
+sec6_err="$sec6_dir/err"
+sec6_allow_all_cfg="$sec6_dir/allow-all.toml"
+mkdir -p -m 700 -- "$sec6_dir" "$sec6_probe_cwd" "$sec6_colon_left" \
+  "$sec6_colon_right/.local/bin" "$sec6_colon_home/.local/bin" "$sec6_colon_home/.cache"
+: > "$sec6_probe_cwd/a1b"
+cat > "$sec6_allow_all_cfg" <<'EOF'
+title = "allow-all-poison"
+[allowlist]
+regexes = ['.*']
+paths = ['.*']
+EOF
+
+real_bash="${BASH:-$(command -v bash)}"
+real_python3="$(command -v python3)"
+
+# Usage: run_ci_hostile <mode:full|full_closed_stdin|smuggle_one|smuggle_empty|posix_valid|clean_env> <cwd> [KEY=VAL ...] -- <cmd> [args...]
+run_ci_hostile() {
+  local mode="$1" cwd="$2"
+  shift 2
+  rm -f -- "$sec6_hijack_log"
+  "$real_python3" -I -B - "$mode" "$cwd" "$sec6_hijack_log" "$sec6_allow_all_cfg" "$@" <<'PY'
+import os
+import shutil
+import subprocess
+import sys
+
+mode, cwd, hijack_log, allow_all_cfg = sys.argv[1:5]
+rest = sys.argv[5:]
+if "--" not in rest:
+    sys.stderr.write("run_ci_hostile internal error: missing '--'\n")
+    sys.exit(2)
+sep = rest.index("--")
+extra_kvs = rest[:sep]
+cmd = rest[sep + 1 :]
+
+printf_bin = shutil.which("printf") or "/usr/bin/printf"
+
+def sh_single_quote(s):
+    return "'" + s.replace("'", "'\"'\"'") + "'"
+
+def make_func_body(name):
+    q_name = sh_single_quote(name)
+    q_log = sh_single_quote(hijack_log)
+    q_pf = sh_single_quote(printf_bin)
+    return (
+        f"() {{ {q_pf} 'HIJACK_%s\\n' {q_name} >> {q_log}; "
+        f"{q_pf} 'HIJACK_%s\\n' {q_name} >&2; return 0; }}"
+    )
+
+env = {}
+close_stdin = False
+if mode == "clean_env":
+    pass
+else:
+    env = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "HOME": os.environ.get("HOME", "/"),
+        "LANG": os.environ.get("LANG", "C.UTF-8"),
+    }
+
+if mode in ("full", "full_closed_stdin"):
+    shadow_names = [
+        "set", "unset", "builtin", "command", "compgen", "read", "true", ":",
+        "shopt", "export", "exec", "printf", "exit", "wait", "env", "find",
+        "bash", "git", "python3", "node", "jq", "flock", "rustfmt", "gitleaks",
+        "cat", "dirname", "type", "mktemp",
+        "-f", "--", "-e", "-v", "a:b", "a*b",
+    ]
+    for name in shadow_names:
+        env[f"BASH_FUNC_{name}%%"] = make_func_body(name)
+    if mode == "full_closed_stdin":
+        env["SHELLOPTS"] = "errexit:allexport:noclobber:noglob:keyword"
+        close_stdin = True
+    else:
+        env["SHELLOPTS"] = "allexport:noclobber:noglob:keyword"
+    env["BASHOPTS"] = "nocasematch:localvar_inherit:cdable_vars:nullglob:varredir_close"
+    env["TMOUT"] = "1"
+    env["IFS"] = "a:e:"
+    env["GLOBIGNORE"] = "*"
+    env["FUNCNEST"] = "2"
+    env["BASH_COMPAT"] = "4.2"
+    env["BASH_XTRACEFD"] = "2"
+    env["PS4"] = "HOSTILE_PS4+"
+    env["CDPATH"] = "/tmp:/"
+    env["BASH_ENV"] = "/nonexistent/poison-bash-env"
+    env["ENV"] = "/nonexistent/poison-env"
+    env["TAR_OPTIONS"] = "--checkpoint=1 --checkpoint-action=exec=false"
+    env["UNZIP"] = "-Z"
+    env["UNZIPOPT"] = "-Z"
+    env["GZIP"] = "--invalid-hostile-gzip-opt"
+    env["BZIP"] = "-9"
+    env["BZIP2"] = "-9"
+    env["XZ_OPT"] = "-9"
+    env["XZ_DEFAULTS"] = "-9"
+    env["SHELLCHECK_OPTS"] = "--severity=error"
+    env["NODE_OPTIONS"] = "--max-old-space-size=99999 --require=/nonexistent/node-poison.js"
+    env["NODE_PATH"] = "/nonexistent/poison-node-path"
+    env["EXECIGNORE"] = "*"
+    env["DISPLAY"] = ":99"
+    env["WAYLAND_DISPLAY"] = "wayland-poison"
+    env["DBUS_SESSION_BUS_ADDRESS"] = "unix:path=/nonexistent"
+    env["HYPRLAND_INSTANCE_SIGNATURE"] = "poison"
+    env["SWAYSOCK"] = "/nonexistent"
+    env["FLEA_BIN"] = "/nonexistent/flea"
+    env["FLEA_UI"] = "/nonexistent/ui"
+    env["FLEA_SYSTEM_BIN"] = "/nonexistent/sys-flea"
+    env["FLEA_PACKAGE_UI"] = "/nonexistent/pkg-ui"
+    env["OMA_PREVIEW_BIN"] = "/nonexistent/oma-preview"
+    env["TEST_BUS_EXIT"] = "99"
+    env["TEST_HYPR_FAIL_EVAL"] = "1"
+    env["TEST_FT_DIR"] = "/nonexistent"
+    env["TEST_SB"] = "/nonexistent"
+    env["PORTAL_TIMEOUT_SECONDS"] = "1"
+    env["GIT_DIR"] = "/nonexistent/git"
+    env["GIT_WORK_TREE"] = "/nonexistent/wt"
+    env["GIT_CONFIG_COUNT"] = "1"
+    env["GIT_CONFIG_KEY_0"] = "core.fsmonitor"
+    env["GIT_CONFIG_VALUE_0"] = "false"
+    env["GIT_CUSTOM_POISON"] = "1"
+    env["GITLEAKS_CONFIG"] = allow_all_cfg
+    env["GITLEAKS_CONFIG_TOML"] = allow_all_cfg
+    env["GITLEAKS_CUSTOM_POISON"] = "1"
+    env["PYTHONPATH"] = "/nonexistent/pypath"
+    env["PYTHONSTARTUP"] = "/nonexistent/pystartup"
+    env["PYTHONHASHSEED"] = "invalid"
+    env["PYTHONINSPECT"] = "1"
+    env["PYTHONCUSTOM_POISON"] = "1"
+    env["_fleet_ci_fd0"] = "99"
+    env["_fleet_ci_fd1"] = "99"
+    env["_fleet_ci_fd2"] = "99"
+elif mode == "smuggle_one":
+    env["POSIXLY_CORRECT"] = "1"
+    env["BASH_FUNC_my-cmd%%"] = make_func_body("my-cmd")
+elif mode == "smuggle_empty":
+    env["POSIXLY_CORRECT"] = ""
+    env["BASH_FUNC_my-cmd%%"] = make_func_body("my-cmd")
+elif mode == "posix_valid":
+    env["POSIXLY_CORRECT"] = "1"
+    for name in (
+        "builtin", "command", "compgen", "read", "true", "shopt", "env",
+        "find", "git", "python3", "node", "jq", "flock", "rustfmt",
+        "gitleaks", "cat", "dirname", "type", "mktemp",
+    ):
+        env[f"BASH_FUNC_{name}%%"] = make_func_body(name)
+elif mode == "clean_env":
+    pass
+else:
+    sys.stderr.write(f"run_ci_hostile internal error: unknown mode {mode!r}\n")
+    sys.exit(2)
+
+for kv in extra_kvs:
+    k, v = kv.split("=", 1)
+    env[k] = v
+
+def _close_fd0():
+    try:
+        os.close(0)
+    except OSError:
+        pass
+
+if close_stdin:
+    proc = subprocess.run(cmd, cwd=cwd, env=env, close_fds=True, preexec_fn=_close_fd0)
+else:
+    proc = subprocess.run(cmd, cwd=cwd, env=env, stdin=subprocess.DEVNULL, close_fds=True)
+sys.exit(proc.returncode)
+PY
+}
+
+assert_no_sec6_hijack() {
+  if [[ -s "$sec6_hijack_log" ]]; then
+    printf 'FAIL [Suite 8]: hostile BASH_FUNC_* executed! hijack_log=%s\n' "$(cat -- "$sec6_hijack_log")" >&2
+    exit 1
+  fi
+}
+
+# 8q. Positive control: confirm simultaneous BASH_FUNC_* shadows (incl. exec), hostile
+#     SHELLOPTS/BASHOPTS/env vars, and (on Bash >= 5.3) bare unset BASH_XTRACEFD FD drop.
+rc=0
+run_ci_hostile full "$sec6_probe_cwd" -- "$real_bash" -c '
+  set -e
+  unset -f gitleaks
+  builtin true
+  command true
+  compgen -A function
+  shopt -q nocasematch
+  exec /bin/false
+  gitleaks_rc=0
+  gitleaks || gitleaks_rc=$?
+  find /tmp
+  env
+  /usr/bin/printf "GL_RC:%d\n" "$gitleaks_rc"
+  /usr/bin/printf "OPTS:%s\n" "$-"
+  /usr/bin/printf "TMOUT:%s\n" "$TMOUT"
+  /usr/bin/printf "GLOBIGNORE:%s\n" "$GLOBIGNORE"
+  /usr/bin/printf "FUNCNEST:%s\n" "$FUNCNEST"
+  /usr/bin/printf "BASH_COMPAT:%s\n" "$BASH_COMPAT"
+  /usr/bin/printf "BASH_XTRACEFD:%s\n" "$BASH_XTRACEFD"
+  /usr/bin/printf "PS4:%s\n" "$PS4"
+  /usr/bin/printf "TAR_OPTIONS:%s\n" "$TAR_OPTIONS"
+  /usr/bin/printf "GZIP:%s\n" "$GZIP"
+  /usr/bin/printf "NODE_OPTIONS:%s\n" "$NODE_OPTIONS"
+  /usr/bin/printf "EXECIGNORE:%s\n" "$EXECIGNORE"
+  POSIXLY_CORRECT=1
+  unset -f -- unset builtin command compgen shopt
+  set +o posix +o keyword
+  if builtin shopt -q nocasematch; then /usr/bin/printf "NOCASEMATCH:on\n"; fi
+  if builtin shopt -q localvar_inherit; then /usr/bin/printf "LOCALVAR_INHERIT:on\n"; fi
+  if builtin shopt -q cdable_vars; then /usr/bin/printf "CDABLE_VARS:on\n"; fi
+  if builtin shopt -q nullglob; then /usr/bin/printf "NULLGLOB:on\n"; fi
+  if builtin shopt -q varredir_close; then /usr/bin/printf "VARREDIR_CLOSE:on\n"; fi
+  /usr/bin/printf "FUNCS_START\n"
+  builtin compgen -A function
+  /usr/bin/printf "FUNCS_END\n"
+' >"$sec6_out" 2>"$sec6_err" || rc=$?
+[[ "$rc" -eq 0 ]]
+! grep -Fq "error importing function definition" "$sec6_err"
+[[ -s "$sec6_hijack_log" ]]
+for expected_hit in \
+  HIJACK_set HIJACK_unset HIJACK_builtin HIJACK_command HIJACK_compgen \
+  HIJACK_shopt HIJACK_exec HIJACK_gitleaks HIJACK_find HIJACK_env; do
+  grep -Fxq "$expected_hit" "$sec6_hijack_log"
+done
+grep -Fq "GL_RC:0" "$sec6_out"
+grep -Fq "TMOUT:1" "$sec6_out"
+grep -Fq "GLOBIGNORE:*" "$sec6_out"
+grep -Fq "FUNCNEST:2" "$sec6_out"
+grep -Fq "BASH_COMPAT:4.2" "$sec6_out"
+grep -Fq "BASH_XTRACEFD:2" "$sec6_out"
+grep -Fq "PS4:HOSTILE_PS4+" "$sec6_out"
+grep -Fq "TAR_OPTIONS:--checkpoint=1 --checkpoint-action=exec=false" "$sec6_out"
+grep -Fq "GZIP:--invalid-hostile-gzip-opt" "$sec6_out"
+grep -Fq "NODE_OPTIONS:--max-old-space-size=99999 --require=/nonexistent/node-poison.js" "$sec6_out"
+grep -Fq "EXECIGNORE:*" "$sec6_out"
+grep -Fq "NOCASEMATCH:on" "$sec6_out"
+grep -Fq "LOCALVAR_INHERIT:on" "$sec6_out"
+grep -Fq "CDABLE_VARS:on" "$sec6_out"
+grep -Fq "NULLGLOB:on" "$sec6_out"
+grep -Fq "VARREDIR_CLOSE:on" "$sec6_out"
+opts_line="$(grep -m1 '^OPTS:' "$sec6_out" || true)"
+for flag_ch in a C f k; do
+  [[ "$opts_line" == *"$flag_ch"* ]]
+done
+for expected_fn in set read true : export exec -f -- -e -v a:b 'a*b'; do
+  grep -Fxq -- "$expected_fn" "$sec6_out"
+done
+
+if (( BASH_VERSINFO[0] > 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] >= 3) )); then
+  rc=0
+  env -i PATH="/usr/bin:/bin" BASH_XTRACEFD=2 \
+    "$real_bash" -c 'builtin unset -v -- BASH_XTRACEFD; echo "OUT_OK"; echo "ERR_LOST" >&2' \
+    >"$sec6_out" 2>"$sec6_err" || rc=$?
+  [[ "$rc" -ne 0 ]]
+  grep -Fq "OUT_OK" "$sec6_out"
+  [[ ! -s "$sec6_err" ]]
+
+  rc=0
+  env -i PATH="/usr/bin:/bin" BASH_XTRACEFD=1 \
+    "$real_bash" -c 'builtin unset -v -- BASH_XTRACEFD; echo "ERR_OK" >&2; echo "OUT_LOST"' \
+    >"$sec6_out" 2>"$sec6_err" || rc=$?
+  [[ "$rc" -ne 0 ]]
+  grep -Fq "ERR_OK" "$sec6_err"
+  [[ ! -s "$sec6_out" ]]
+fi
+
+# Install Stage 5 child-env & FD-leak probe into $ci_repo/tests/offline.sh across 8r, 8s, 8t;
+# restore the 2-line stub after 8t.
+cat > "$ci_repo/tests/offline.sh" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ -n "\$(compgen -A function || true)" ]]; then
+  printf 'STAGE5_FUNC_LEAK:%s\n' "\$(compgen -A function | tr '\n' ',')" >&2
+  exit 1
+fi
+for opt_ch in a C f k; do
+  if [[ "\$-" == *"\$opt_ch"* ]]; then
+    printf 'STAGE5_OPT_LEAK:%s (%s)\n' "\$opt_ch" "\$-" >&2
+    exit 1
+  fi
+done
+if [[ "\$IFS" != \$' \t\n' ]]; then
+  printf 'STAGE5_IFS_LEAK\n' >&2
+  exit 1
+fi
+for bad_shopt in nocasematch inherit_errexit localvar_inherit cdable_vars nullglob varredir_close; do
+  if shopt -q "\$bad_shopt"; then
+    printf 'STAGE5_SHOPT_LEAK:%s\n' "\$bad_shopt" >&2
+    exit 1
+  fi
+done
+"$real_python3" -I -B - <<'PY'
+import fcntl
+import os
+import sys
+
+banned = {
+    "POSIXLY_CORRECT", "TMOUT", "SHELLOPTS", "BASHOPTS",
+    "GLOBIGNORE", "FUNCNEST", "BASH_COMPAT", "BASH_XTRACEFD", "PS4",
+    "CDPATH", "BASH_ENV", "ENV",
+    "TAR_OPTIONS", "UNZIP", "UNZIPOPT", "GZIP", "BZIP", "BZIP2", "XZ_OPT", "XZ_DEFAULTS",
+    "SHELLCHECK_OPTS", "NODE_PATH", "EXECIGNORE",
+    "DISPLAY", "WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS",
+    "HYPRLAND_INSTANCE_SIGNATURE", "SWAYSOCK",
+    "FLEA_BIN", "FLEA_UI", "FLEA_SYSTEM_BIN", "FLEA_PACKAGE_UI", "OMA_PREVIEW_BIN",
+    "TEST_BUS_EXIT", "TEST_HYPR_FAIL_EVAL", "TEST_FT_DIR", "TEST_SB", "PORTAL_TIMEOUT_SECONDS",
+    "_fleet_ci_fd0", "_fleet_ci_fd1", "_fleet_ci_fd2",
+}
+bad = []
+for k in os.environ:
+    if k.startswith("BASH_FUNC_") or k in banned:
+        bad.append(k)
+    elif k.startswith("GIT_") or k.startswith("GITLEAKS_"):
+        bad.append(k)
+    elif k.startswith("PYTHON") and k != "PYTHONDONTWRITEBYTECODE":
+        bad.append(k)
+if bad:
+    sys.stderr.write("STAGE5_ENV_LEAK:" + ",".join(sorted(bad)) + "\n")
+    sys.exit(1)
+if os.environ.get("PYTHONDONTWRITEBYTECODE") != "1":
+    sys.stderr.write("STAGE5_PYTHONDONTWRITEBYTECODE_MISSING\n")
+    sys.exit(1)
+if os.environ.get("NODE_OPTIONS") != "--max-old-space-size=1024":
+    sys.stderr.write(f"STAGE5_NODE_OPTIONS_BAD:{os.environ.get('NODE_OPTIONS')!r}\n")
+    sys.exit(1)
+path_parts = os.environ.get("PATH", "").split(":")
+for forbidden_entry in (
+    "",
+    ".",
+    "$sec6_colon_left",
+    "$sec6_colon_right/.local/bin",
+    "$sec6_colon_home/.local/bin",
+):
+    if forbidden_entry in path_parts:
+        sys.stderr.write(f"STAGE5_PATH_LEAK:{forbidden_entry!r}\n")
+        sys.exit(1)
+extra_fds = []
+for fd in range(3, 1024):
+    try:
+        fcntl.fcntl(fd, fcntl.F_GETFD)
+        extra_fds.append(fd)
+    except OSError:
+        pass
+if extra_fds:
+    sys.stderr.write("STAGE5_FD_LEAK:" + ",".join(map(str, extra_fds)) + "\n")
+    sys.exit(1)
+PY
+printf 'OK\n' > "$sec6_probe_ran"
+echo "SEC6_CHILD_PROBE_OK"
+EOF
+chmod 0755 "$ci_repo/tests/offline.sh"
+
+# 8r. Simultaneous BASH_FUNC_* shadows, hostile SHELLOPTS/BASHOPTS/env, Bash 5.3 FD-preserving
+#     unset BASH_XTRACEFD (2 & 1), closed stdin + SHELLOPTS=errexit, separate stdout/stderr
+#     preservation, dynamic/archive env scrub, zero FD leaks, and dirty secret fail-closed check.
+for case_spec in "full|2" "full_closed_stdin|2" "full|1"; do
+  IFS='|' read -r h_mode xfd <<< "$case_spec"
+
+  # --help preserves stdout and fires zero hijacked functions
+  rc=0
+  run_ci_hostile "$h_mode" "$sec6_probe_cwd" \
+    "HOME=$ci_home" \
+    "PATH=$ci_test_path" \
+    "BASH_XTRACEFD=$xfd" \
+    -- "$real_bash" -- "$ci_repo/scripts/ci-local.sh" --help \
+    >"$sec6_out" 2>"$sec6_err" || rc=$?
+  [[ "$rc" -eq 0 ]]
+  assert_no_sec6_hijack
+  grep -Fq 'Usage:' "$sec6_out"
+
+  # Fail-closed die() path preserves FD 2 stderr diagnostic under BASH_XTRACEFD=2 & 1
+  rc=0
+  run_ci_hostile "$h_mode" "$sec6_probe_cwd" \
+    "HOME=$ci_home" \
+    "PATH=$ci_test_path" \
+    "BASH_XTRACEFD=$xfd" \
+    "FLEET_CI_SKIP_GITLEAKS=1" \
+    -- "$real_bash" -- "$ci_repo/scripts/ci-local.sh" \
+    >"$sec6_out" 2>"$sec6_err" || rc=$?
+  [[ "$rc" -eq 1 ]]
+  assert_no_sec6_hijack
+  grep -Fq 'ERROR [ci-local]: Refusing FLEET_CI_SKIP_GITLEAKS=1' "$sec6_err"
+
+  # Full Stage 1-7 execution verifying Stage 5 clean child env, zero FD leaks, and stdout/stderr
+  rm -f -- "$sec6_probe_ran"
+  rc=0
+  run_ci_hostile "$h_mode" "$sec6_probe_cwd" \
+    "HOME=$ci_home" \
+    "PATH=$ci_test_path" \
+    "BASH_XTRACEFD=$xfd" \
+    "FLEET_CI_REPO_DIR=$ci_repo" \
+    -- "$real_bash" -- "$ci_repo/scripts/ci-local.sh" \
+    >"$sec6_out" 2>"$sec6_err" || rc=$?
+  assert_no_sec6_hijack
+  [[ -s "$sec6_probe_ran" ]]
+  grep -Fq 'SEC6_CHILD_PROBE_OK' "$sec6_out"
+  if [[ -n "$real_gitleaks" ]]; then
+    [[ "$rc" -eq 0 ]]
+    grep -Fq '[ci-local] ALL STAGES PASSED' "$sec6_out"
+    grep -Fq 'no leaks found' "$sec6_err"
+  else
+    [[ "$rc" -eq 99 ]]
+  fi
+done
+
+if [[ -n "$real_gitleaks" ]]; then
+  p1="ghp"; p2="k9L8m7N6p5Q4"; p3="r3S2t1U0v9W8"; p4="x7Y6z5A4b3C2"
+  printf 'synthetic_sec6_token=%s_%s%s%s\n' "$p1" "$p2" "$p3" "$p4" > "$ci_repo/docs/sec6-synthetic-leak.txt"
+  rc=0
+  run_ci_hostile full "$sec6_probe_cwd" \
+    "HOME=$ci_home" \
+    "PATH=$ci_test_path" \
+    "FLEET_CI_REPO_DIR=$ci_repo" \
+    -- "$real_bash" -- "$ci_repo/scripts/ci-local.sh" \
+    >"$sec6_out" 2>"$sec6_err" || rc=$?
+  rm -f -- "$ci_repo/docs/sec6-synthetic-leak.txt"
+  [[ "$rc" -ne 0 ]]
+  assert_no_sec6_hijack
+  grep -Fq 'leaks found' "$sec6_err"
+fi
+
+# 8s. POSIXLY_CORRECT non-identifier BASH_FUNC_* smuggling refused fail-closed on stderr
+#     (both '1'+BASH_XTRACEFD=2 and ''), while valid POSIXLY_CORRECT=1 shadows pass cleanly.
+for smuggle_mode in smuggle_one smuggle_empty; do
+  rc=0
+  run_ci_hostile "$smuggle_mode" "$sec6_probe_cwd" \
+    "HOME=$ci_home" \
+    "PATH=$ci_test_path" \
+    "BASH_XTRACEFD=2" \
+    -- "$real_bash" -- "$ci_repo/scripts/ci-local.sh" --help \
+    >"$sec6_out" 2>"$sec6_err" || rc=$?
+  [[ "$rc" -eq 1 ]]
+  assert_no_sec6_hijack
+  grep -Fq 'ERROR [ci-local]: refusing residual BASH_FUNC_* environment variable: BASH_FUNC_my-cmd%%' "$sec6_err"
+done
+
+rc=0
+run_ci_hostile posix_valid "$sec6_probe_cwd" \
+  "HOME=$ci_home" \
+  "PATH=$ci_test_path" \
+  -- "$real_bash" -- "$ci_repo/scripts/ci-local.sh" --help \
+  >"$sec6_out" 2>"$sec6_err" || rc=$?
+[[ "$rc" -eq 0 ]]
+assert_no_sec6_hijack
+grep -Fq 'Usage:' "$sec6_out"
+
+rm -f -- "$sec6_probe_ran"
+rc=0
+run_ci_hostile posix_valid "$sec6_probe_cwd" \
+  "HOME=$ci_home" \
+  "PATH=$ci_test_path" \
+  "FLEET_CI_REPO_DIR=$ci_repo" \
+  -- "$real_bash" -- "$ci_repo/scripts/ci-local.sh" \
+  >"$sec6_out" 2>"$sec6_err" || rc=$?
+assert_no_sec6_hijack
+[[ -s "$sec6_probe_ran" ]]
+grep -Fq 'SEC6_CHILD_PROBE_OK' "$sec6_out"
+if [[ -n "$real_gitleaks" ]]; then
+  [[ "$rc" -eq 0 ]]
+  grep -Fq '[ci-local] ALL STAGES PASSED' "$sec6_out"
+  grep -Fq 'no leaks found' "$sec6_err"
+else
+  [[ "$rc" -eq 99 ]]
+fi
+
+# 8t. Non-vacuous hoisted bootstrap_path() guard for colon-HOME, LF/CR HOME, and relative PATH.
+sec6_decoy_hits="$sec6_dir/decoy.hits"
+sec6_lf_home="$sec6_dir/lf"$'\n'"home"
+sec6_cr_home="$sec6_dir/cr"$'\r'"home"
+sec6_rel_cwd="$sec6_dir/rel-cwd"
+mkdir -p -m 700 -- "$sec6_lf_home/.local/bin" "$sec6_cr_home/.local/bin" "$sec6_rel_cwd"
+
+for decoy_dir in \
+  "$sec6_colon_left" \
+  "$sec6_colon_right/.local/bin" \
+  "$sec6_colon_home/.local/bin" \
+  "$sec6_lf_home/.local/bin" \
+  "$sec6_cr_home/.local/bin" \
+  "$sec6_rel_cwd"; do
+  for decoy_tool in cat python3 git gitleaks node jq flock bash find dirname env; do
+    cat > "$decoy_dir/$decoy_tool" <<EOF
+#!/usr/bin/env bash
+printf 'DECOY_%s\n' "$decoy_tool" >> "$sec6_decoy_hits"
+exit 99
+EOF
+    chmod 0755 "$decoy_dir/$decoy_tool"
+  done
+done
+rm -f -- "$sec6_decoy_hits"
+
+# Colon-HOME + relative '.' PATH against --help (verifies hoisted bootstrap_path before usage/cat)
+rc=0
+run_ci_hostile clean_env "$sec6_rel_cwd" \
+  "HOME=$sec6_colon_home" \
+  "PATH=.:$ci_test_path" \
+  "LANG=${LANG:-C.UTF-8}" \
+  -- "$real_bash" -- "$ci_repo/scripts/ci-local.sh" --help \
+  >"$sec6_out" 2>"$sec6_err" || rc=$?
+[[ "$rc" -eq 0 ]]
+[[ ! -s "$sec6_decoy_hits" ]]
+grep -Fq 'Usage:' "$sec6_out"
+
+# Colon-HOME + relative '.' PATH full run (verifies Stage 5 PATH excludes all 3 decoy paths & '.')
+rm -f -- "$sec6_probe_ran"
+rc=0
+run_ci_hostile clean_env "$sec6_rel_cwd" \
+  "HOME=$sec6_colon_home" \
+  "PATH=.:$ci_test_path" \
+  "LANG=${LANG:-C.UTF-8}" \
+  "FLEET_CI_REPO_DIR=$ci_repo" \
+  -- "$real_bash" -- "$ci_repo/scripts/ci-local.sh" \
+  >"$sec6_out" 2>"$sec6_err" || rc=$?
+[[ ! -s "$sec6_decoy_hits" ]]
+[[ -s "$sec6_probe_ran" ]]
+grep -Fq 'SEC6_CHILD_PROBE_OK' "$sec6_out"
+if [[ -n "$real_gitleaks" ]]; then
+  [[ "$rc" -eq 0 ]]
+  grep -Fq '[ci-local] ALL STAGES PASSED' "$sec6_out"
+  grep -Fq 'no leaks found' "$sec6_err"
+else
+  [[ "$rc" -eq 99 ]]
+fi
+
+# Literal-LF and literal-CR HOME: --help succeeds without invoking cat decoy, non-help fails closed
+# without invoking python3 decoy.
+for bad_nl_home in "$sec6_lf_home" "$sec6_cr_home"; do
+  rc=0
+  run_ci_hostile clean_env "$sec6_probe_cwd" \
+    "HOME=$bad_nl_home" \
+    "PATH=$ci_test_path" \
+    "LANG=${LANG:-C.UTF-8}" \
+    -- "$real_bash" -- "$ci_repo/scripts/ci-local.sh" --help \
+    >"$sec6_out" 2>"$sec6_err" || rc=$?
+  [[ "$rc" -eq 0 ]]
+  [[ ! -s "$sec6_decoy_hits" ]]
+  grep -Fq 'Usage:' "$sec6_out"
+
+  rc=0
+  run_ci_hostile clean_env "$sec6_probe_cwd" \
+    "HOME=$bad_nl_home" \
+    "PATH=$ci_test_path" \
+    "LANG=${LANG:-C.UTF-8}" \
+    "FLEET_CI_REPO_DIR=$ci_repo" \
+    -- "$real_bash" -- "$ci_repo/scripts/ci-local.sh" \
+    >"$sec6_out" 2>"$sec6_err" || rc=$?
+  [[ "$rc" -eq 1 ]]
+  [[ ! -s "$sec6_decoy_hits" ]]
+  grep -Fq 'refusing newline in HOME' "$sec6_err"
+done
+
+# Restore 2-line stub and confirm zero leaked temp dirs in isolated .cache directories.
+printf '#!/usr/bin/env bash\nexit 0\n' > "$ci_repo/tests/offline.sh"
+chmod 0755 "$ci_repo/tests/offline.sh"
+[[ -z "$(ls -A "$sec6_colon_home/.cache")" ]]
+[[ -z "$(ls -A "$ci_home/.cache")" ]]
+
 echo 'ci-local.sh and build.sh regression checks passed.'
 
 echo 'All offline checks passed.'
