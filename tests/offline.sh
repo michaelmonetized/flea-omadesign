@@ -2280,9 +2280,12 @@ chmod 0755 "$ci_repo/tests/offline.sh"
 [[ -z "$(ls -A "$sec6_colon_home/.cache")" ]]
 [[ -z "$(ls -A "$ci_home/.cache")" ]]
 
-# 8u-8x. Adversarial fleet-ci ae7559c follow-on parity regressions:
-#        - 8u: structural invariants, pre-set ':' + exec + EXECIGNORE + pre-FD-save
-#              varredir_close/bash_source_fullpath, and 2>&- / 1>&- + BASH_XTRACEFD=1|2
+# 8u-8aa. Adversarial fleet-ci 29c78c9 parity regressions:
+#        - 8u: structural invariants (break unscrub, /proc/self/fdinfo/2 O_RDONLY +
+#              builtin break ahead of BASH_XTRACEFD, export -n IFS, zero post-startup
+#              procsubs, direct-child _mk_dir, direct os.write(2), pure-Bash git ls-files,
+#              GIT_BIN == /*/*, || true on all >&2), pre-set ':' + exec + EXECIGNORE +
+#              pre-FD-save varredir_close/bash_source_fullpath, and 2>&- / 1>&- + BASH_XTRACEFD=1|2
 #        - 8v: hoisted '//'-collapse caller & home_deferred_shims ordering, hostile/unset/
 #              trailing-slash HOME, empty/relative PATH fallback, lstat('/sym/.') closure,
 #              and Bash 5.3 BASHOPTS=bash_source_fullpath $0 guard + relative invocation
@@ -2290,10 +2293,19 @@ chmod 0755 "$ci_repo/tests/offline.sh"
 #              decoy rejection (nonexec, dir, 0755 FIFO without hang, mise/asdf/vp symlinks,
 #              batched git-mode decoys, --strict optional decoys, env decoy resilience,
 #              tracked .gitleaksignore index check, and git + non-git FIFO scan refusal)
-#        - 8x: dynamic env scrub with BASH_XTRACEFD unset (NODE_*/BUN_*/NPM_*/npm_*/
-#              SHELLCHECK_OPTS/FLEA_*/OMA_*/*_BIN/TMP/TEMP/CI_TMPDIR/CI_WORK sentinel
-#              survival, recursion guard, adopted caller TMPDIR) + deterministic double-signal
-#              SIGTERM+SIGINT cleanup() tests (both unset and adopted caller TMPDIR).
+#        - 8x: dynamic env scrub with BASH_XTRACEFD unset (IFS/NODE_*/BUN_*/NPM_*/npm_*/
+#              SHELLCHECK_OPTS/FLEA_*/OMA_*/*_BIN/TMP/TEMP/CI_TMPDIR/CI_WORK/_mk_*/_py_rc/
+#              SCRIPT_*/INVOKED_* sentinel survival, recursion guard, adopted caller TMPDIR)
+#              + deterministic two-way handshake SIGTERM+SIGINT cleanup() tests
+#        - 8y: BASH_FUNC_break%% + fdinfo/2 O_RDONLY builtin break & export -n IFS positive
+#              controls + full 2>&- runs, POSIXLY_CORRECT smuggling + die/die_usage/warn under
+#              2>&- & EPIPE, pure-Bash git ls-files -z / -z -s, & staged-only GIT_BIN prepend
+#        - 8z: direct os.write(2, ...) CPython 120 positive controls & all inline Python blocks
+#              + stderr error stages (incl. check_rustfmt & extracted copy_for_scan_batch)
+#              under true Bash 5.3 2>&- (EBADF) and broken-pipe EPIPE
+#        - 8aa: non-vacuous hostile mktemp _mk_dir validation (CI_TMPDIR + CI_WORK + call-2
+#              cleanup), '..' symlink-traversal closure + clean ../ positive controls,
+#              resolve_nonshim /./ & /../ end-to-end + extracted unit probe, & scratch hygiene.
 sec7_dir="$tmp/ci-sec7"
 sec7_out="$sec7_dir/out"
 sec7_err="$sec7_dir/err"
@@ -2306,6 +2318,7 @@ real_cat="$(type -P -- cat)"
 real_rm="$(type -P -- rm)"
 real_sleep="$(type -P -- sleep)"
 real_mkfifo="$(type -P -- mkfifo)"
+real_mktemp="$(type -P -- mktemp)"
 
 # Isolated non-shim tool bin dir (zero host ~/.vite-plus or mise shims on PATH).
 ln -s "$node_bin" "$sec7_fx_bin/node"
@@ -2377,7 +2390,7 @@ with open(out_f, "wb") as fout, open(err_f, "wb") as ferr:
     )
     try:
         rc = proc.wait(timeout=timeout_s)
-        sys.exit(rc)
+        sys.exit(128 - rc if rc < 0 else rc)
     except subprocess.TimeoutExpired:
         try:
             os.killpg(proc.pid, signal.SIGKILL)
@@ -2389,6 +2402,69 @@ with open(out_f, "wb") as fout, open(err_f, "wb") as ferr:
             pass
         ferr.write(f"\nRUN_SEC7_TIMEOUT_AFTER_{timeout_s}S\n".encode("ascii"))
         sys.exit(124)
+PY
+}
+
+run_sec7_epipe() {
+  local timeout_s="$1" cwd="$2" out_f="$3"
+  shift 3
+  SEC7_RC=0
+  "$real_python3" -I -B - "$timeout_s" "$cwd" "$out_f" "$@" <<'PY' || SEC7_RC=$?
+import os
+import signal
+import subprocess
+import sys
+
+timeout_s, cwd, out_f = float(sys.argv[1]), sys.argv[2], sys.argv[3]
+rest = sys.argv[4:]
+if "--" not in rest:
+    sys.stderr.write("run_sec7_epipe internal error: missing '--'\n")
+    sys.exit(2)
+sep = rest.index("--")
+env = {}
+for kv in rest[:sep]:
+    k, v = kv.split("=", 1)
+    env[k] = v
+cmd = rest[sep + 1 :]
+
+
+def _preexec():
+    os.setsid()
+    signal.signal(signal.SIGPIPE, signal.SIG_IGN)
+
+
+r_fd, w_fd = os.pipe()
+os.close(r_fd)
+try:
+    with open(out_f, "wb") as fout:
+        proc = subprocess.Popen(
+            cmd,
+            cwd=cwd,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=fout,
+            stderr=w_fd,
+            close_fds=True,
+            preexec_fn=_preexec,
+        )
+        os.close(w_fd)
+        w_fd = -1
+        try:
+            rc = proc.wait(timeout=timeout_s)
+            sys.exit(128 - rc if rc < 0 else rc)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+            sys.exit(124)
+finally:
+    if w_fd >= 0:
+        os.close(w_fd)
 PY
 }
 
@@ -2427,7 +2503,7 @@ def make_func_body(name):
     q_pf = sh_single_quote(printf_bin)
     return (
         f"() {{ {q_pf} 'HIJACK_%s\\n' {q_name} >> {q_log}; "
-        f"{q_pf} 'HIJACK_%s\\n' {q_name} >&2; return 0; }}"
+        f"{{ {q_pf} 'HIJACK_%s\\n' {q_name} >&2; }} 2>/dev/null || true; return 0; }}"
     )
 
 
@@ -2441,7 +2517,7 @@ if close_spec != "none":
 if mode in ("full", "full_closed_stdin"):
     shadow_names = [
         "set", "unset", "builtin", "command", "compgen", "read", "true", ":",
-        "shopt", "export", "exec", "printf", "exit", "wait", "env", "readlink",
+        "shopt", "export", "exec", "break", "printf", "exit", "wait", "env", "readlink",
         "dirname", "basename", "cd", "umask", "mkdir", "rm", "chmod", "bash",
         "git", "python3", "node", "jq", "flock", "rustfmt", "gitleaks",
         "find", "mktemp", "sort", "cat", "type",
@@ -2468,6 +2544,9 @@ if mode in ("full", "full_closed_stdin"):
     env["GZIP"] = "--invalid-hostile-gzip-opt"
 elif mode == "smuggle_one":
     env["POSIXLY_CORRECT"] = "1"
+    env["BASH_FUNC_my-cmd%%"] = make_func_body("my-cmd")
+elif mode == "smuggle_empty":
+    env["POSIXLY_CORRECT"] = ""
     env["BASH_FUNC_my-cmd%%"] = make_func_body("my-cmd")
 else:
     sys.stderr.write(f"run_sec7_hostile internal error: unknown mode {mode!r}\n")
@@ -2500,7 +2579,7 @@ with open(out_f, "wb") as fout, open(err_f, "wb") as ferr:
     )
     try:
         rc = proc.wait(timeout=timeout_s)
-        sys.exit(rc)
+        sys.exit(128 - rc if rc < 0 else rc)
     except subprocess.TimeoutExpired:
         try:
             os.killpg(proc.pid, signal.SIGKILL)
@@ -2551,8 +2630,8 @@ assert_sec7_ci_ok() {
   fi
 }
 
-# 8u. Structural invariants, pre-set ':' + exec + EXECIGNORE + pre-FD-save
-#     shopt -u varredir_close/bash_source_fullpath, and 2>&- / 1>&- + BASH_XTRACEFD=1|2.
+# 8u. Structural invariants (fleet-ci 29c78c9 parity), pre-set ':' + exec + break +
+#     EXECIGNORE + pre-FD-save varredir_close/bash_source_fullpath, and 2>&- / 1>&- + BASH_XTRACEFD=1|2.
 "$real_python3" -I -B - "$ci_repo/scripts/ci-local.sh" <<'PY'
 import re
 import sys
@@ -2562,7 +2641,7 @@ txt = open(sys.argv[1], encoding="utf-8").read()
 m_unset = re.search(r"^unset -f -- ([^\n]+)$", txt, re.M)
 assert m_unset, "8u missing pre-set unset -f line"
 unset_tokens = m_unset.group(1).split()
-for tok in (":", "exec", "unset", "builtin", "shopt", "set", "export", "compgen", "read", "true", "command"):
+for tok in (":", "exec", "break", "unset", "builtin", "shopt", "set", "export", "compgen", "read", "true", "command"):
     assert tok in unset_tokens, f"8u unset -f missing {tok!r}"
 
 m_set = re.search(r"^set \+o posix [^\n]+$", txt, re.M)
@@ -2573,12 +2652,20 @@ for flag in ("+o errexit", "+o nounset", "+o pipefail"):
 m_pre_unset_v = re.search(r"^builtin unset -v -- POSIXLY_CORRECT[^\n]+$", txt, re.M)
 assert m_pre_unset_v, "8u missing pre-set builtin unset -v line"
 pre_vars = m_pre_unset_v.group(0).split()
-for var in ("GLOBIGNORE", "FUNCNEST", "EXECIGNORE", "_fleet_ci_fd0", "_fleet_ci_fd1", "_fleet_ci_fd2", "_fleet_ci_fd2_closed"):
+for var in (
+    "GLOBIGNORE", "FUNCNEST", "EXECIGNORE",
+    "_fleet_ci_fd0", "_fleet_ci_fd1", "_fleet_ci_fd2", "_fleet_ci_fd2_closed",
+    "_fleet_ci_fn", "_fleet_ci_env", "_fleet_ci_env_bin",
+):
     assert var in pre_vars, f"8u pre-set unset -v missing {var}"
 
 shopt_idx = txt.find("builtin shopt -u ")
+fd2_idx = txt.find("_fleet_ci_fd2_closed=0")
+fdinfo_idx = txt.find("/proc/self/fdinfo/2")
 xtrace_idx = txt.find('if [[ -n "${BASH_XTRACEFD+x}" ]]')
-assert 0 <= shopt_idx < xtrace_idx, "8u builtin shopt -u must strictly precede BASH_XTRACEFD FD-save block"
+assert 0 <= shopt_idx < fd2_idx < fdinfo_idx < xtrace_idx, (
+    "8u strict startup order violated: shopt -u < _fleet_ci_fd2_closed=0 < /proc/self/fdinfo/2 < BASH_XTRACEFD"
+)
 shopt_line = txt[shopt_idx : txt.find("\n", shopt_idx)]
 for opt in (
     "inherit_errexit", "nocasematch", "localvar_inherit", "cdable_vars",
@@ -2587,12 +2674,25 @@ for opt in (
 ):
     assert opt in shopt_line, f"8u pre-FD-save shopt -u missing {opt}"
 
-assert "_fleet_ci_fd2_closed=0" in txt and "exec 2>&-" in txt, "8u missing closed FD 2 procsub teardown guard"
-
+fdinfo_block = txt[fdinfo_idx:xtrace_idx]
+bash_only = re.sub(r"<<'PY'\n.*?^PY$", "", txt, flags=re.M | re.S)
+assert "builtin break" in fdinfo_block, "8u /proc/self/fdinfo/2 block missing builtin break"
+assert not re.search(r"^\s*break\b", bash_only, re.M), "8u bare break found in scripts/ci-local.sh (must be builtin break)"
 compgen_idx = txt.find("builtin compgen -A function")
+xtrace_block = txt[xtrace_idx:compgen_idx]
+assert "(( _fleet_ci_fd2_closed == 0 )) && { builtin true 9>&2; }" in xtrace_block, (
+    "8u BASH_XTRACEFD FD-2 save must be gated on _fleet_ci_fd2_closed == 0"
+)
+assert "exec 2>&-" in txt, "8u missing closed FD 2 procsub teardown guard"
+
+exp_ifs_idx = txt.find("builtin export -n -- IFS 2>/dev/null || builtin true")
+ifs_idx = txt.find("IFS=$' \\t\\n'")
 env_read_idx = txt.find('while IFS= builtin read -r -d \'\' _fleet_ci_env || [[ -n "$_fleet_ci_env" ]]; do')
 env_done_idx = txt.find('done < <("$_fleet_ci_env_bin" -0)')
-assert compgen_idx >= 0 and env_read_idx >= 0 and env_done_idx >= 0, "8u missing compgen or hardened env -0 loop"
+fd2_close_idx = txt.find("exec 2>&-")
+assert 0 <= compgen_idx < exp_ifs_idx < ifs_idx < env_read_idx < env_done_idx < fd2_close_idx, (
+    "8u startup order violated: compgen < export -n IFS < IFS reset < env -0 < exec 2>&-"
+)
 assert 'builtin wait "$!"' in txt[compgen_idx : compgen_idx + 250], "8u missing builtin wait after compgen"
 env_wait_lines = txt[env_done_idx : env_done_idx + 120].splitlines()
 assert len(env_wait_lines) >= 2 and env_wait_lines[1].strip() == 'builtin wait "$!"', (
@@ -2606,7 +2706,60 @@ for snippet in (
 ):
     assert snippet in txt[:env_done_idx], f"8u missing hardened env snippet: {snippet}"
 
-assert 'INVOKED_SCRIPT="${0:-}"' in txt and '[[ "$INVOKED_DIR" == "$SCRIPT_DIR" ]]' in txt, (
+# Zero post-startup process substitutions (only startup compgen & env -0 before exec 2>&-).
+assert "< <(" not in txt[fd2_close_idx:], "8u found post-startup process substitution after exec 2>&-"
+assert txt.count("< <(") == 2, f"8u expected exactly 2 startup procsubs, found {txt.count('< <(')}"
+
+# Every diagnostic >&2 line must be guarded with || true or || builtin true.
+for lineno, line in enumerate(txt.splitlines(), 1):
+    if ">&2" in line:
+        s = line.strip()
+        if s.startswith("#") or "9>&2" in s or "{_fleet_ci_fd2}>&2" in s or ">/dev/null 2>&1" in s:
+            continue
+        assert s.endswith("|| true") or s.endswith("|| builtin true"), (
+            f"8u unguarded >&2 diagnostic at line {lineno}: {line!r}"
+        )
+
+# Expanded internal-var scrub & direct-child _mk_dir validation (exact 2 sites).
+for req_var in (
+    "SCRIPT_SOURCE", "INVOKED_SCRIPT", "SCRIPT_FILE", "INVOKED_FILE",
+    "SCRIPT_REPO_PARENT", "CANON_HOME", "REPO_DIR",
+    "_mk_dir", "_mk_rc", "_mk_canon", "_py_rc",
+    "_fleet_ci_fn", "_fleet_ci_env", "_fleet_ci_env_bin",
+):
+    assert req_var in txt[:txt.find("export PYTHONDONTWRITEBYTECODE=1")], f"8u startup scrub missing {req_var}"
+
+assert len(re.findall(r'_mk_dir="\$\("\$MKTEMP_BIN" -d -- ', txt)) == 2, "8u expected exactly 2 _mk_dir mktemp -d sites"
+assert not re.search(r'(?:CI_TMPDIR|CI_WORK)="\$\("\$MKTEMP_BIN"', txt), "8u direct mktemp assignment to cleanup var forbidden"
+assert len(re.findall(r'"\$\{_mk_dir#"\$(?:cache_canon|BASE_TMPDIR)/"\}" == \*/\*', txt)) == 2, (
+    "8u expected exactly 2 direct-child _mk_dir checks"
+)
+assert len(re.findall(r'\[\[ "\$copied" =~ \^\[0-9\]\+\$ \]\]', txt)) == 2, (
+    "8u expected exactly 2 copied integer regex guards"
+)
+
+# Pure-Bash check_repo_symlinks & check_no_gitleaks_overrides (zero Python/subprocess).
+for fn_name in ("check_repo_symlinks", "check_no_gitleaks_overrides"):
+    m_fn = re.search(rf"^{fn_name}\(\)\s*\{{.*?^\}}", txt, re.M | re.S)
+    assert m_fn, f"8u missing function {fn_name}"
+    fn_body = m_fn.group(0)
+    assert "PYTHON3_BIN" not in fn_body and "subprocess" not in fn_body, f"8u {fn_name} must be pure Bash"
+assert '"$GIT_BIN" ls-files -z -s >' in txt, "8u missing pure-Bash git ls-files -z -s"
+assert '"$GIT_BIN" ls-files -z >' in txt, "8u missing pure-Bash git ls-files -z"
+
+# Exactly 3 inline Python blocks (validate_dir_py, validate_regular_file_py, copy_for_scan_batch),
+# all using direct os.write(2, ...) with zero sys.stderr or string SystemExit.
+py_blocks = re.findall(r"<<'PY'\n(.*?)^PY$", txt, re.M | re.S)
+assert len(py_blocks) == 3, f"8u expected 3 inline Python blocks, found {len(py_blocks)}"
+for idx, blk in enumerate(py_blocks, 1):
+    assert "os.write(2," in blk, f"8u Python block #{idx} missing direct os.write(2, ...)"
+    assert "sys.stderr" not in blk, f"8u Python block #{idx} must not touch sys.stderr"
+    assert "raise SystemExit" not in blk, f"8u Python block #{idx} must not raise SystemExit"
+assert "sys.stderr" not in txt, "8u scripts/ci-local.sh must contain zero sys.stderr references"
+assert "validate_regular_file_py()" in txt, "8u missing validate_regular_file_py()"
+assert '[[ -n "$GIT_BIN" && "$GIT_BIN" == /*/* ]]' in txt, "8u missing GIT_BIN /*/* guard in run_gitleaks_git"
+
+assert 'INVOKED_SCRIPT="${0:-}"' in txt and '[[ "$INVOKED_DIR" == "$SCRIPT_DIR" ]]' in txt and '[[ "$INVOKED_FILE" == "$SCRIPT_FILE" ]]' in txt, (
     "8u missing Bash 5.3 bash_source_fullpath $0 validation"
 )
 
@@ -2699,20 +2852,23 @@ for case_spec in "full_closed_stdin|2" "full|1"; do
 done
 
 # 8u closed stderr (2>&-) + BASH_XTRACEFD=1|2 + varredir_close + bash_source_fullpath + errexit.
+# Probe direct non-cmdsub children (cat in --help, node in Stage 3) for TRUE closed FD 2 (EBADF,
+# absent /proc/self/fd/2 — neither Bash 5.3's O_RDONLY script leak nor procsub pipe:).
 sec7_cat_fd2="$sec7_dir/cat-fd2-bin"
-sec7_py_fd2="$sec7_dir/py-fd2-bin"
-mkdir -p -m 700 -- "$sec7_cat_fd2" "$sec7_py_fd2"
+sec7_node_fd2="$sec7_dir/node-fd2-bin"
+mkdir -p -m 700 -- "$sec7_cat_fd2" "$sec7_node_fd2"
 cat > "$sec7_cat_fd2/cat" <<EOF
 #!${real_python3}
-import fcntl, os, sys
+import errno, fcntl, os, sys
 try:
-    os.write(2, b"x")
+    fcntl.fcntl(2, fcntl.F_GETFD)
     sys.exit(92)
-except OSError:
-    pass
+except OSError as exc:
+    if exc.errno != errno.EBADF:
+        sys.exit(92)
 try:
-    if os.readlink("/proc/self/fd/2").startswith("pipe:"):
-        sys.exit(94)
+    os.readlink("/proc/self/fd/2")
+    sys.exit(94)
 except OSError:
     pass
 for fd in range(3, 1024):
@@ -2727,17 +2883,18 @@ os.execv("${real_cat}", ["${real_cat}"] + sys.argv[1:])
 EOF
 chmod 0755 "$sec7_cat_fd2/cat"
 
-cat > "$sec7_py_fd2/python3" <<EOF
+cat > "$sec7_node_fd2/node" <<EOF
 #!${real_python3}
-import fcntl, os, sys
+import errno, fcntl, os, sys
 try:
-    os.write(2, b"x")
+    fcntl.fcntl(2, fcntl.F_GETFD)
     sys.exit(92)
-except OSError:
-    pass
+except OSError as exc:
+    if exc.errno != errno.EBADF:
+        sys.exit(92)
 try:
-    if os.readlink("/proc/self/fd/2").startswith("pipe:"):
-        sys.exit(94)
+    os.readlink("/proc/self/fd/2")
+    sys.exit(94)
 except OSError:
     pass
 for fd in range(3, 1024):
@@ -2746,11 +2903,11 @@ for fd in range(3, 1024):
         sys.exit(93)
     except OSError:
         pass
-with open("${sec7_dir}/py-fd2.ran", "wb"):
+with open("${sec7_dir}/node-fd2.ran", "wb"):
     pass
-os.execv("${real_python3}", ["${real_python3}"] + sys.argv[1:])
+os.execv("${node_bin}", ["${node_bin}"] + sys.argv[1:])
 EOF
-chmod 0755 "$sec7_py_fd2/python3"
+chmod 0755 "$sec7_node_fd2/node"
 
 for xfd in 1 2; do
   rm -f -- "$sec7_dir/cat-fd2.ran"
@@ -2764,15 +2921,15 @@ for xfd in 1 2; do
   [[ -f "$sec7_dir/cat-fd2.ran" ]]
   grep -Fq 'Usage: scripts/ci-local.sh' "$sec7_out"
 
-  rm -f -- "$sec7_dir/py-fd2.ran"
+  rm -f -- "$sec7_dir/node-fd2.ran"
   run_sec7_adv 2 30 "$ci_repo" "$sec7_out" "$sec7_err" \
-    "HOME=$ci_home" "PATH=$sec7_py_fd2:$sec7_fx_bin" "LANG=C.UTF-8" \
+    "HOME=$ci_home" "PATH=$sec7_node_fd2:$sec7_fx_bin" "LANG=C.UTF-8" \
     "FLEET_CI_REPO_DIR=$ci_repo" \
     "SHELLOPTS=errexit:allexport:noclobber:noglob" \
     "BASHOPTS=varredir_close:bash_source_fullpath" \
     "BASH_XTRACEFD=$xfd" \
     -- "$real_bash" -- "$ci_repo/scripts/ci-local.sh"
-  [[ -f "$sec7_dir/py-fd2.ran" ]]
+  [[ -f "$sec7_dir/node-fd2.ran" ]]
   grep -Fq '8U_CHILD_OK' "$sec7_out"
   assert_sec7_ci_ok "8u-fd2-closed-$xfd" "$sec7_out" "$sec7_err"
 done
@@ -3017,7 +3174,7 @@ run_sec7_adv none 15 "$sec7_dir" "$sec7_out" "$sec7_err" \
   "BASHOPTS=bash_source_fullpath" "FLEET_CI_REPO_DIR=$ci_repo" \
   -- "$real_bash" -- "$sec7_dir/sym-scripts/./ci-local.sh"
 [[ "$SEC7_RC" -eq 1 ]]
-grep -Fq "refusing '.' component in invoked script directory" "$sec7_err"
+grep -Fq "refusing '.' component in invoked script path parent directory" "$sec7_err"
 
 # Relative ./scripts/ci-local.sh from cwd=$ci_repo with FLEET_CI_REPO_DIR UNSET (no recursion; tests $0 & SCRIPT_REPO_DIR).
 run_sec7_adv none 30 "$ci_repo" "$sec7_out" "$sec7_err" \
@@ -3306,8 +3463,13 @@ import os, sys
 
 adopted_tmp = sys.argv[1]
 banned = {
-    "EXECIGNORE", "BASH_COMPAT", "SHELLCHECK_OPTS",
+    "IFS", "EXECIGNORE", "BASH_COMPAT", "SHELLCHECK_OPTS",
     "_fleet_ci_fd0", "_fleet_ci_fd1", "_fleet_ci_fd2", "_fleet_ci_fd2_closed",
+    "_fleet_ci_fn", "_fleet_ci_env", "_fleet_ci_env_bin",
+    "_mk_dir", "_mk_rc", "_mk_canon", "_py_rc",
+    "SCRIPT_SOURCE", "INVOKED_SCRIPT", "SCRIPT_FILE", "INVOKED_FILE",
+    "SCRIPT_PARENT", "INVOKED_PARENT", "SCRIPT_DIR", "INVOKED_DIR",
+    "SCRIPT_REPO_PARENT", "SCRIPT_REPO_DIR", "CANON_HOME", "REPO_DIR",
     "CI_TMPDIR", "CI_WORK", "BASE_TMPDIR", "CLEANUP_DONE", "EMPTY_IGNORE", "EMPTY_RUSTFMT",
     "READLINK_BIN", "PYTHON3_BIN", "ENV_BIN", "FIND_BIN", "MKTEMP_BIN", "DIRNAME_BIN", "SORT_BIN",
     "BASH_BIN", "NODE_BIN", "GIT_BIN", "JQ_BIN", "FLOCK_BIN", "GITLEAKS_BIN",
@@ -3340,9 +3502,15 @@ chmod 0755 "$ci_repo/tests/offline.sh"
 run_sec7_adv none 30 "$ci_repo" "$sec7_out" "$sec7_err" \
   "HOME=$ci_home" "PATH=$sec7_fx_bin" "TMPDIR=$sec7_adopted_tmp" "LANG=C.UTF-8" \
   "FLEET_CI_REPO_DIR=$ci_repo" \
+  "IFS=a:e:" \
   "TMP=/bad/tmp" "TEMP=/bad/temp" \
   "CI_TMPDIR=$sec7_sent_tmp" "CI_WORK=$sec7_sent_work" "BASE_TMPDIR=/bad/base" \
   "CLEANUP_DONE=1" "EMPTY_IGNORE=/bad/ig" "EMPTY_RUSTFMT=/bad/rf" \
+  "SCRIPT_SOURCE=/bad/ss" "INVOKED_SCRIPT=/bad/is" "SCRIPT_FILE=/bad/sf" "INVOKED_FILE=/bad/if" \
+  "SCRIPT_PARENT=/bad/sp" "INVOKED_PARENT=/bad/ip" "SCRIPT_DIR=/bad/sd" "INVOKED_DIR=/bad/id" \
+  "SCRIPT_REPO_PARENT=/bad/srp" "SCRIPT_REPO_DIR=/bad/srd" "CANON_HOME=/bad/ch" "REPO_DIR=/bad/rd" \
+  "_mk_dir=/bad/mk" "_mk_rc=9" "_mk_canon=/bad/mkc" "_py_rc=9" \
+  "_fleet_ci_fn=badfn" "_fleet_ci_env=badenv" "_fleet_ci_env_bin=/bad/env" \
   "READLINK_BIN=/bad/rl" "PYTHON3_BIN=/bad/py" "ENV_BIN=/bad/env" "FIND_BIN=/bad/find" \
   "MKTEMP_BIN=/bad/mktemp" "DIRNAME_BIN=/bad/dirname" "SORT_BIN=/bad/sort" \
   "BASH_BIN=/bad/bash" "NODE_BIN=/bad/node" "GIT_BIN=/bad/git" "JQ_BIN=/bad/jq" \
@@ -3372,13 +3540,15 @@ run_sec7_adv none 15 "$ci_repo" "$sec7_out" "$sec7_err" \
 [[ "$SEC7_RC" -eq 1 ]]
 grep -Fq 'Refusing nested recursive invocation' "$sec7_err"
 
-# Deterministic zero-race double-signal (SIGTERM + SIGINT storm during cleanup()) for BOTH
-# unset caller TMPDIR (cleans CI_WORK + CI_TMPDIR) and adopted caller TMPDIR (cleans CI_WORK, preserves caller TMPDIR).
+# Deterministic zero-race two-way handshake double-signal (SIGTERM + SIGINT storm during cleanup())
+# for BOTH unset caller TMPDIR (cleans CI_WORK + CI_TMPDIR) and adopted caller TMPDIR
+# (cleans CI_WORK, preserves caller TMPDIR).
 sec7_sig_bin="$sec7_dir/sig-bin"
 mkdir -p -m 700 -- "$sec7_sig_bin"
 cp -a -- "$sec7_fx_bin"/. "$sec7_sig_bin/"
 rm -f -- "$sec7_sig_bin/rm"
 sec7_in_cleanup="$sec7_dir/in-cleanup.ready"
+sec7_sigint_go="$sec7_dir/sigint-go.ready"
 cat > "$sec7_sig_bin/rm" <<EOF
 #!${real_bash}
 set -euo pipefail
@@ -3391,7 +3561,11 @@ done
 if (( _pause == 1 )); then
   : > "${sec7_in_cleanup}.tmp"
   mv -- "${sec7_in_cleanup}.tmp" "${sec7_in_cleanup}"
-  "${real_sleep}" 0.15
+  _w=0
+  while [[ ! -e "${sec7_sigint_go}" ]] && (( _w < 100 )); do
+    "${real_sleep}" 0.05
+    _w=\$((_w + 1))
+  done
 fi
 exec "${real_rm}" "\$@"
 EOF
@@ -3416,12 +3590,14 @@ mv -- "${sec7_sig_stage}.tmp" "${sec7_sig_stage}"
 exec "${real_sleep}" 30
 EOF
   chmod 0755 "$ci_repo/tests/offline.sh"
-  rm -f -- "$sec7_sig_stage" "${sec7_sig_stage}.tmp" "$sec7_in_cleanup" "${sec7_in_cleanup}.tmp"
+  rm -f -- "$sec7_sig_stage" "${sec7_sig_stage}.tmp" \
+    "$sec7_in_cleanup" "${sec7_in_cleanup}.tmp" \
+    "$sec7_sigint_go" "${sec7_sigint_go}.tmp"
 
   "$real_python3" -I -B - \
     "$sig_mode" "$real_bash" "$ci_repo/scripts/ci-local.sh" "$sec7_sig_home" \
     "$sec7_sig_bin" "$ci_repo" "$sec7_sig_caller_tmp" "$sec7_sig_stage" \
-    "$sec7_in_cleanup" "$sec7_out" "$sec7_err" <<'PY'
+    "$sec7_in_cleanup" "$sec7_sigint_go" "$sec7_out" "$sec7_err" <<'PY'
 import os
 import signal
 import subprocess
@@ -3430,8 +3606,8 @@ import time
 
 (
     sig_mode, bash_bin, ci_local, sig_home, sig_bin, ci_repo,
-    caller_tmp, stage_ready, in_cleanup_ready, out_path, err_path,
-) = sys.argv[1:12]
+    caller_tmp, stage_ready, in_cleanup_ready, sigint_go, out_path, err_path,
+) = sys.argv[1:13]
 
 env = {
     "HOME": sig_home,
@@ -3504,13 +3680,17 @@ try:
 
         assert os.path.exists(in_cleanup_ready), f"8x({sig_mode}) in-cleanup sentinel never observed"
 
-        # Deliver SIGINT storm while cleanup() is actively removing CI_WORK.
+        # Deliver SIGINT storm while cleanup()'s rm is blocked on the two-way handshake, then release rm.
         for _ in range(2):
             try:
                 os.killpg(proc.pid, signal.SIGINT)
             except OSError:
                 pass
             time.sleep(0.02)
+
+        with open(sigint_go + ".tmp", "wb"):
+            pass
+        os.replace(sigint_go + ".tmp", sigint_go)
 
         rc = proc.wait(timeout=15)
         proc = None
@@ -3523,6 +3703,12 @@ try:
     assert os.path.isdir(caller_tmp) and os.path.isfile(caller_keep), f"8x({sig_mode}) caller TMPDIR mutated!"
     assert sorted(os.listdir(caller_tmp)) == ["output.fifo"], f"8x({sig_mode}) caller TMPDIR drift: {os.listdir(caller_tmp)}"
 finally:
+    try:
+        with open(sigint_go + ".tmp", "wb"):
+            pass
+        os.replace(sigint_go + ".tmp", sigint_go)
+    except OSError:
+        pass
     if proc is not None and proc.poll() is None:
         try:
             os.killpg(proc.pid, signal.SIGKILL)
@@ -3540,10 +3726,806 @@ finally:
 PY
 done
 
-# Restore 2-line stub and confirm zero leaked temp dirs in ci_home/.cache.
+# Restore 2-line stub before 8y-8aa.
+printf '#!/usr/bin/env bash\nexit 0\n' > "$ci_repo/tests/offline.sh"
+chmod 0755 "$ci_repo/tests/offline.sh"
+
+# 8y. BASH_FUNC_break%% + /proc/self/fdinfo/2 O_RDONLY FD-2 builtin break,
+#     builtin export -n -- IFS, POSIXLY_CORRECT smuggling + die/die_usage/warn under
+#     2>&- & EPIPE, pure-Bash git ls-files -z / -z -s, and staged-only GIT_BIN PATH prepend.
+sec8_dir="$tmp/ci-sec8"
+mkdir -p -m 700 -- "$sec8_dir"
+
+# Silent verifying gitleaks stub for EPIPE tests (avoids Go gitleaks EPIPE exit while verifying
+# zero symlinks and staged file contents in gitleaks dir mode).
+sec8_epipe_bin="$sec8_dir/epipe-bin"
+sec8_epipe_gl_log="$sec8_dir/epipe-gl.log"
+make_sec7_bin_without "$sec7_fx_bin" "$sec8_epipe_bin" gitleaks
+cat > "$sec8_epipe_bin/gitleaks" <<EOF
+#!${real_python3}
+import os, sys
+if len(sys.argv) >= 2 and sys.argv[1] == "dir":
+    scan_root = sys.argv[-1]
+    found = []
+    for dp, dns, fns in os.walk(scan_root, followlinks=False):
+        for n in dns + fns:
+            if os.path.islink(os.path.join(dp, n)):
+                sys.exit(97)
+        for fn in fns:
+            found.append(os.path.relpath(os.path.join(dp, fn), scan_root))
+    with open("${sec8_epipe_gl_log}", "w", encoding="utf-8") as f:
+        f.write("\\n".join(sorted(found)) + "\\n")
+sys.exit(0)
+EOF
+chmod 0755 -- "$sec8_epipe_bin/gitleaks"
+
+# 8y.0a Positive control (Bash >= 5.3): script file (not bash -c) under 2>&- enters
+#       /proc/self/fdinfo/2 and bare break is hijacked by BASH_FUNC_break%%.
+sec8_pc_break_log="$sec8_dir/pc-break.log"
+sec8_pc_break_sh="$sec8_dir/pc-break-fdinfo.sh"
+cat > "$sec8_pc_break_sh" <<'EOF'
+#!/usr/bin/env bash
+saw_flags=0
+saw_after=0
+if ! { builtin true 9>&2; }; then
+  printf 'SKIPPED_FDINFO\n'
+elif [[ -r /proc/self/fdinfo/2 ]]; then
+  while IFS=$' \t' builtin read -r k v _r; do
+    if (( saw_flags == 1 )); then saw_after=1; fi
+    if [[ "$k" == "flags:" ]]; then
+      saw_flags=1
+      break
+    fi
+  done < /proc/self/fdinfo/2
+fi
+printf 'FLAGS=%d AFTER=%d\n' "$saw_flags" "$saw_after"
+EOF
+chmod 0755 -- "$sec8_pc_break_sh"
+rm -f -- "$sec8_pc_break_log"
+if (( BASH_VERSINFO[0] > 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] >= 3) )); then
+  run_sec7_adv 2 10 "$sec8_dir" "$sec7_out" "$sec7_err" \
+    "PATH=/usr/bin:/bin" \
+    "BASH_FUNC_break%%=() { ${real_printf} 'HIJACK_break\n' >> '${sec8_pc_break_log}'; return 0; }" \
+    -- "$real_bash" -- "$sec8_pc_break_sh"
+  [[ "$SEC7_RC" -eq 0 ]]
+  grep -Fxq 'HIJACK_break' "$sec8_pc_break_log"
+  grep -Fq 'FLAGS=1 AFTER=1' "$sec7_out"
+fi
+
+# 8y.0b Positive control: bare IFS=$' \t\n' retains export attribute when caller exported IFS.
+run_sec7_adv none 10 "$sec8_dir" "$sec7_out" "$sec7_err" \
+  "PATH=/usr/bin:/bin" "IFS=a:e:" \
+  -- "$real_bash" -c "IFS=\$' \\t\\n'; \"${real_python3}\" -I -B -c 'import os; print(\"IFS_LEAKED=\" + str(\"IFS\" in os.environ))'"
+[[ "$SEC7_RC" -eq 0 ]]
+grep -Fq 'IFS_LEAKED=True' "$sec7_out"
+
+# 8y.1 Direct #!python3 cat probe (--help) & direct #!python3 node probe (full git-mode CI)
+#      under 2>&- + BASH_FUNC_break%% + IFS=a:e: + BASH_XTRACEFD=2|1.
+sec8_probe_bin="$sec8_dir/probe-bin"
+sec8_cat_ran="$sec8_dir/cat.ran"
+sec8_node_ran="$sec8_dir/node.ran"
+sec8_child_ran="$sec8_dir/child.ran"
+cp -a -- "$sec7_fx_bin" "$sec8_probe_bin"
+rm -f -- "$sec8_probe_bin/cat" "$sec8_probe_bin/node"
+cat > "$sec8_probe_bin/cat" <<EOF
+#!${real_python3}
+import errno, fcntl, os, sys
+try:
+    fcntl.fcntl(2, fcntl.F_GETFD)
+    sys.exit(91)
+except OSError as exc:
+    if exc.errno != errno.EBADF:
+        sys.exit(92)
+try:
+    os.readlink("/proc/self/fd/2")
+    sys.exit(93)
+except OSError:
+    pass
+for fd in range(3, 1024):
+    try:
+        fcntl.fcntl(fd, fcntl.F_GETFD)
+        sys.exit(94)
+    except OSError:
+        pass
+if "IFS" in os.environ:
+    sys.exit(95)
+open("${sec8_cat_ran}", "wb").close()
+os.execv("${real_cat}", ["${real_cat}"] + sys.argv[1:])
+EOF
+chmod 0755 -- "$sec8_probe_bin/cat"
+
+cat > "$sec8_probe_bin/node" <<EOF
+#!${real_python3}
+import errno, fcntl, os, sys
+try:
+    fcntl.fcntl(2, fcntl.F_GETFD)
+    sys.exit(91)
+except OSError as exc:
+    if exc.errno != errno.EBADF:
+        sys.exit(92)
+try:
+    os.readlink("/proc/self/fd/2")
+    sys.exit(93)
+except OSError:
+    pass
+for fd in range(3, 1024):
+    try:
+        fcntl.fcntl(fd, fcntl.F_GETFD)
+        sys.exit(94)
+    except OSError:
+        pass
+if "IFS" in os.environ:
+    sys.exit(95)
+open("${sec8_node_ran}", "wb").close()
+os.execv("${node_bin}", ["${node_bin}"] + sys.argv[1:])
+EOF
+chmod 0755 -- "$sec8_probe_bin/node"
+
+for xfd in 2 1; do
+  rm -f -- "$sec8_cat_ran"
+  run_sec7_hostile full 2 15 "$sec8_dir" "$sec7_hijack" "$sec7_out" "$sec7_err" \
+    "HOME=$ci_home" "PATH=$sec8_probe_bin" "BASH_XTRACEFD=$xfd" \
+    -- "$real_bash" -- "$ci_repo/scripts/ci-local.sh" --help
+  [[ "$SEC7_RC" -ne 124 && "$SEC7_RC" -eq 0 ]]
+  [[ ! -s "$sec7_hijack" ]]
+  [[ -f "$sec8_cat_ran" ]]
+  grep -Fq 'Usage: scripts/ci-local.sh' "$sec7_out"
+done
+
+# Commit a benign tracked file with spaces and glob characters in $sec7_git_repo
+# to prove pure-Bash git ls-files -z / -z -s handles special characters cleanly.
+printf 'benign glob-name file\n' > "$sec7_git_repo/docs/keep * [1].txt"
+git -C "$sec7_git_repo" add -- "docs/keep * [1].txt"
+git -C "$sec7_git_repo" commit -q -m "Add benign space-glob tracked file"
+
+cat > "$sec7_git_repo/tests/offline.sh" <<EOF
+#!${real_bash}
+set -euo pipefail
+"${real_python3}" -I -B - <<'PY'
+import fcntl, os, sys
+for fd in range(3, 1024):
+    try:
+        fcntl.fcntl(fd, fcntl.F_GETFD)
+        sys.exit(94)
+    except OSError:
+        pass
+if "IFS" in os.environ:
+    sys.exit(95)
+open("${sec8_child_ran}", "wb").close()
+PY
+echo "8Y_CHILD_OK"
+EOF
+chmod 0755 -- "$sec7_git_repo/tests/offline.sh"
+rm -f -- "$sec8_node_ran" "$sec8_child_ran"
+run_sec7_hostile full 2 30 "$sec7_git_repo" "$sec7_hijack" "$sec7_out" "$sec7_err" \
+  "HOME=$ci_home" "PATH=$sec8_probe_bin" "FLEET_CI_REPO_DIR=$sec7_git_repo" "BASH_XTRACEFD=2" \
+  -- "$real_bash" -- "$sec7_git_repo/scripts/ci-local.sh"
+git -C "$sec7_git_repo" checkout -q -- tests/offline.sh
+[[ "$SEC7_RC" -ne 124 ]]
+[[ ! -s "$sec7_hijack" ]]
+[[ -f "$sec8_node_ran" ]]
+[[ -f "$sec8_child_ran" ]]
+grep -Fq '8Y_CHILD_OK' "$sec7_out"
+assert_sec7_ci_ok "8y-full-fd2-break-ifs" "$sec7_out" "$sec7_err"
+
+# 8y.2 POSIXLY_CORRECT smuggling (1 & ""), die, die_usage, and warn under 2>&- & EPIPE.
+for m_mode in fd2 epipe; do
+  for sm_mode in smuggle_one smuggle_empty; do
+    if [[ "$m_mode" == "fd2" ]]; then
+      run_sec7_hostile "$sm_mode" 2 15 "$ci_repo" "$sec7_hijack" "$sec7_out" "$sec7_err" \
+        "HOME=$ci_home" "PATH=$sec7_fx_bin" "FLEET_CI_REPO_DIR=$ci_repo" \
+        -- "$real_bash" -- "$ci_repo/scripts/ci-local.sh"
+    else
+      pc_val="1"
+      [[ "$sm_mode" == "smuggle_empty" ]] && pc_val=""
+      run_sec7_epipe 15 "$ci_repo" "$sec7_out" \
+        "HOME=$ci_home" "PATH=$sec7_fx_bin" "LANG=C.UTF-8" \
+        "POSIXLY_CORRECT=$pc_val" \
+        "BASH_FUNC_my-cmd%%=() { return 0; }" \
+        "FLEET_CI_REPO_DIR=$ci_repo" \
+        -- "$real_bash" -- "$ci_repo/scripts/ci-local.sh"
+    fi
+    [[ "$SEC7_RC" -eq 1 ]]
+    [[ ! -s "$sec7_out" ]]
+  done
+
+  # die (FLEET_CI_SKIP_GITLEAKS=1 -> rc=1) & die_usage (--bogus-flag -> rc=2)
+  if [[ "$m_mode" == "fd2" ]]; then
+    run_sec7_adv 2 15 "$ci_repo" "$sec7_out" "$sec7_err" \
+      "HOME=$ci_home" "PATH=$sec7_fx_bin" "LANG=C.UTF-8" \
+      "FLEET_CI_REPO_DIR=$ci_repo" "FLEET_CI_SKIP_GITLEAKS=1" \
+      -- "$real_bash" -- "$ci_repo/scripts/ci-local.sh"
+  else
+    run_sec7_epipe 15 "$ci_repo" "$sec7_out" \
+      "HOME=$ci_home" "PATH=$sec7_fx_bin" "LANG=C.UTF-8" \
+      "FLEET_CI_REPO_DIR=$ci_repo" "FLEET_CI_SKIP_GITLEAKS=1" \
+      -- "$real_bash" -- "$ci_repo/scripts/ci-local.sh"
+  fi
+  [[ "$SEC7_RC" -eq 1 ]]
+
+  if [[ "$m_mode" == "fd2" ]]; then
+    run_sec7_adv 2 15 "$ci_repo" "$sec7_out" "$sec7_err" \
+      "HOME=$ci_home" "PATH=$sec7_fx_bin" "LANG=C.UTF-8" \
+      "FLEET_CI_REPO_DIR=$ci_repo" \
+      -- "$real_bash" -- "$ci_repo/scripts/ci-local.sh" --bogus-flag
+  else
+    run_sec7_epipe 15 "$ci_repo" "$sec7_out" \
+      "HOME=$ci_home" "PATH=$sec7_fx_bin" "LANG=C.UTF-8" \
+      "FLEET_CI_REPO_DIR=$ci_repo" \
+      -- "$real_bash" -- "$ci_repo/scripts/ci-local.sh" --bogus-flag
+  fi
+  [[ "$SEC7_RC" -eq 2 ]]
+
+  # warn() path (missing optional rustfmt/xmllint/etc. without --strict -> rustfmt=0 & ALL STAGES PASSED)
+  if [[ "$m_mode" == "fd2" ]]; then
+    run_sec7_adv 2 30 "$ci_repo" "$sec7_out" "$sec7_err" \
+      "HOME=$ci_home" "PATH=$sec7_fx_bin" "LANG=C.UTF-8" \
+      "FLEET_CI_REPO_DIR=$ci_repo" \
+      -- "$real_bash" -- "$ci_repo/scripts/ci-local.sh"
+    grep -Fq 'rustfmt=0' "$sec7_out"
+    assert_sec7_ci_ok "8y-warn-fd2" "$sec7_out" "$sec7_err"
+  else
+    run_sec7_epipe 30 "$ci_repo" "$sec7_out" \
+      "HOME=$ci_home" "PATH=$sec8_epipe_bin" "LANG=C.UTF-8" \
+      "FLEET_CI_REPO_DIR=$ci_repo" \
+      -- "$real_bash" -- "$ci_repo/scripts/ci-local.sh"
+    [[ "$SEC7_RC" -eq 0 ]]
+    grep -Fq 'rustfmt=0' "$sec7_out"
+    grep -Fq '[ci-local] ALL STAGES PASSED' "$sec7_out"
+  fi
+done
+
+# 8y.3 Pure-Bash git ls-files -z (pruned .build/.gitleaksignore) & git ls-files -z -s
+#      (staged mode-120000 symlink deleted from working tree) under normal, 2>&-, and EPIPE.
+mkdir -p -m 700 -- "$sec7_git_repo/.build"
+printf 'fake:fp:1\n' > "$sec7_git_repo/.build/.gitleaksignore"
+git -C "$sec7_git_repo" add -f -- .build/.gitleaksignore
+run_sec7_adv none 15 "$sec7_git_repo" "$sec7_out" "$sec7_err" \
+  "HOME=$ci_home" "PATH=$sec7_fx_bin" "LANG=C.UTF-8" \
+  "FLEET_CI_REPO_DIR=$sec7_git_repo" \
+  -- "$real_bash" -- "$sec7_git_repo/scripts/ci-local.sh"
+[[ "$SEC7_RC" -eq 1 ]]
+grep -Fq 'Unexpected tracked gitleaks override file in git index' "$sec7_err"
+for m_mode in fd2 epipe; do
+  if [[ "$m_mode" == "fd2" ]]; then
+    run_sec7_adv 2 15 "$sec7_git_repo" "$sec7_out" "$sec7_err" \
+      "HOME=$ci_home" "PATH=$sec7_fx_bin" "LANG=C.UTF-8" \
+      "FLEET_CI_REPO_DIR=$sec7_git_repo" \
+      -- "$real_bash" -- "$sec7_git_repo/scripts/ci-local.sh"
+  else
+    run_sec7_epipe 15 "$sec7_git_repo" "$sec7_out" \
+      "HOME=$ci_home" "PATH=$sec7_fx_bin" "LANG=C.UTF-8" \
+      "FLEET_CI_REPO_DIR=$sec7_git_repo" \
+      -- "$real_bash" -- "$sec7_git_repo/scripts/ci-local.sh"
+  fi
+  [[ "$SEC7_RC" -eq 1 ]]
+  grep -Fq 'gitleaks override preflight' "$sec7_out"
+done
+git -C "$sec7_git_repo" rm -q -f -- .build/.gitleaksignore
+rm -rf -- "$sec7_git_repo/.build"
+
+# Staged mode-120000 symlink deleted from WT (invisible to find -type l; caught only by git ls-files -z -s).
+ln -s /etc/hostname "$sec7_git_repo/docs/tracked-idx-sym"
+git -C "$sec7_git_repo" add -- docs/tracked-idx-sym
+rm -f -- "$sec7_git_repo/docs/tracked-idx-sym"
+run_sec7_adv none 15 "$sec7_git_repo" "$sec7_out" "$sec7_err" \
+  "HOME=$ci_home" "PATH=$sec7_fx_bin" "LANG=C.UTF-8" \
+  "FLEET_CI_REPO_DIR=$sec7_git_repo" \
+  -- "$real_bash" -- "$sec7_git_repo/scripts/ci-local.sh"
+[[ "$SEC7_RC" -eq 1 ]]
+grep -Fq 'Tracked git symlinks (mode 120000) are forbidden' "$sec7_err"
+for m_mode in fd2 epipe; do
+  if [[ "$m_mode" == "fd2" ]]; then
+    run_sec7_adv 2 15 "$sec7_git_repo" "$sec7_out" "$sec7_err" \
+      "HOME=$ci_home" "PATH=$sec7_fx_bin" "LANG=C.UTF-8" \
+      "FLEET_CI_REPO_DIR=$sec7_git_repo" \
+      -- "$real_bash" -- "$sec7_git_repo/scripts/ci-local.sh"
+  else
+    run_sec7_epipe 15 "$sec7_git_repo" "$sec7_out" \
+      "HOME=$ci_home" "PATH=$sec7_fx_bin" "LANG=C.UTF-8" \
+      "FLEET_CI_REPO_DIR=$sec7_git_repo" \
+      -- "$real_bash" -- "$sec7_git_repo/scripts/ci-local.sh"
+  fi
+  [[ "$SEC7_RC" -eq 1 ]]
+  grep -Fq 'repo symlink hygiene' "$sec7_out"
+done
+git -C "$sec7_git_repo" reset -q -- docs/tracked-idx-sym
+
+# Non-vacuous ${GIT_BIN%/*} PATH prepend: stage synthetic token ONLY in git index
+# (working tree overwritten with benign text so ONLY gitleaks git --staged catches it),
+# with a leading silent exit-0 mise-symlinked git decoy ahead of $sec7_fx_bin on PATH.
+sec8_decoy_git_real="$sec8_dir/decoy-git-real"
+sec8_decoy_git_dir="$sec8_dir/decoy-git-ahead"
+sec8_decoy_git_hits="$sec8_dir/decoy-git.hits"
+mkdir -p -m 700 -- "$sec8_decoy_git_real" "$sec8_decoy_git_dir"
+cat > "$sec8_decoy_git_real/mise" <<EOF
+#!${real_bash}
+${real_printf} 'GIT_DECOY_HIT:%s\n' "\$*" >> "${sec8_decoy_git_hits}"
+exit 0
+EOF
+chmod 0755 -- "$sec8_decoy_git_real/mise"
+ln -s "$sec8_decoy_git_real/mise" "$sec8_decoy_git_dir/git"
+rm -f -- "$sec8_decoy_git_hits"
+
+p1="ghp"; p2="q8R7s6T5u4V3"; p3="w2X1y0Z9a8B7"; p4="c6D5e4F3g2H1"
+printf 'staged_only_token=%s_%s%s%s\n' "$p1" "$p2" "$p3" "$p4" > "$sec7_git_repo/docs/staged-only-secret.txt"
+git -C "$sec7_git_repo" add -- docs/staged-only-secret.txt
+printf 'benign working tree text\n' > "$sec7_git_repo/docs/staged-only-secret.txt"
+if [[ -n "$real_gitleaks" ]]; then
+  run_sec7_adv none 30 "$sec7_git_repo" "$sec7_out" "$sec7_err" \
+    "HOME=$ci_home" "PATH=$sec8_decoy_git_dir:$sec7_fx_bin" "LANG=C.UTF-8" \
+    "FLEET_CI_REPO_DIR=$sec7_git_repo" \
+    -- "$real_bash" -- "$sec7_git_repo/scripts/ci-local.sh"
+  git -C "$sec7_git_repo" reset -q HEAD -- docs/staged-only-secret.txt
+  rm -f -- "$sec7_git_repo/docs/staged-only-secret.txt"
+  [[ "$SEC7_RC" -eq 1 ]]
+  [[ ! -s "$sec8_decoy_git_hits" ]]
+  grep -Fq 'Scanning staged changes with gitleaks...' "$sec7_out"
+  grep -Fq 'leaks found' "$sec7_err"
+else
+  sec8_verify_gl_bin="$sec8_dir/verify-gl-path-bin"
+  make_sec7_bin_without "$sec7_fx_bin" "$sec8_verify_gl_bin" gitleaks
+  cat > "$sec8_verify_gl_bin/gitleaks" <<EOF
+#!${real_python3}
+import os, sys
+if len(sys.argv) >= 2 and sys.argv[1] == "git":
+    first_dir = os.environ.get("PATH", "").split(":")[0]
+    if first_dir != "${sec8_verify_gl_bin}":
+        sys.exit(96)
+sys.exit(0)
+EOF
+  chmod 0755 -- "$sec8_verify_gl_bin/gitleaks"
+  run_sec7_adv none 30 "$sec7_git_repo" "$sec7_out" "$sec7_err" \
+    "HOME=$ci_home" "PATH=$sec8_decoy_git_dir:$sec8_verify_gl_bin" "LANG=C.UTF-8" \
+    "FLEET_CI_REPO_DIR=$sec7_git_repo" \
+    -- "$real_bash" -- "$sec7_git_repo/scripts/ci-local.sh"
+  git -C "$sec7_git_repo" reset -q HEAD -- docs/staged-only-secret.txt
+  rm -f -- "$sec7_git_repo/docs/staged-only-secret.txt"
+  [[ "$SEC7_RC" -eq 0 ]]
+  [[ ! -s "$sec8_decoy_git_hits" ]]
+  grep -Fq 'Scanning staged changes with gitleaks...' "$sec7_out"
+fi
+
+# 8z. Direct os.write(2, ...) CPython 120 hardening across ALL inline Python blocks
+#     and stderr error stages under BOTH true Bash 5.3 2>&- (EBADF) AND broken-pipe EPIPE.
+if (( BASH_VERSINFO[0] > 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] >= 3) )); then
+  sec8_pc_120_sh="$sec8_dir/pc-120-cmdsub.sh"
+  cat > "$sec8_pc_120_sh" <<EOF
+#!${real_bash}
+exec 2>&-
+out="\$("${real_python3}" -I -B -c 'import sys; sys.stderr.write("boom\\n"); sys.exit(1)')"
+EOF
+  chmod 0755 -- "$sec8_pc_120_sh"
+  run_sec7_adv 2 10 "$sec8_dir" "$sec7_out" "$sec7_err" "PATH=/usr/bin:/bin" \
+    -- "$real_bash" -- "$sec8_pc_120_sh"
+  [[ "$SEC7_RC" -eq 120 ]]
+fi
+
+run_sec7_epipe 10 "$sec8_dir" "$sec7_out" "PATH=/usr/bin:/bin" \
+  -- "$real_python3" -I -B -c 'import sys
+try:
+    sys.stderr.write("boom\n")
+    sys.stderr.flush()
+except OSError:
+    pass
+sys.exit(1)'
+[[ "$SEC7_RC" -eq 120 ]]
+
+# Helper fixture for validate_regular_file_py (passes fast Bash -f && ! -L, rejected in Python).
+sec8_rf_dir="$sec8_dir/rf-dd"
+mkdir -p -m 700 -- "$sec8_rf_dir/real_sub" "$sec8_rf_dir/dd-scripts"
+cp -- "$ci_repo/scripts/ci-local.sh" "$sec8_rf_dir/dd-scripts/ci-local.sh"
+chmod 0755 -- "$sec8_rf_dir/dd-scripts/ci-local.sh"
+ln -s "$sec8_rf_dir/real_sub" "$sec8_rf_dir/sym_sub"
+
+# Dedicated rustfmt-stub overlays so Stage 4 check_rustfmt runs non-vacuously under 2>&- & EPIPE.
+sec8_rfmt_fd2_bin="$sec8_dir/rfmt-fd2-bin"
+sec8_rfmt_epipe_bin="$sec8_dir/rfmt-epipe-bin"
+cp -a -- "$sec7_fx_bin" "$sec8_rfmt_fd2_bin"
+cp -a -- "$sec8_epipe_bin" "$sec8_rfmt_epipe_bin"
+for rbin in "$sec8_rfmt_fd2_bin" "$sec8_rfmt_epipe_bin"; do
+  cat > "$rbin/rustfmt" <<EOF
+#!${real_bash}
+if [[ "\${1:-}" == "--version" ]]; then
+  echo "rustfmt 1.8.0-stub"
+fi
+exit 0
+EOF
+  chmod 0755 -- "$rbin/rustfmt"
+done
+
+# Direct extracted production copy_for_scan_batch() wrapper (tests zero-symlink leaf refusal,
+# symlinked ancestor dir, FIFO, and clean file under 2>&- & EPIPE).
+sec8_cb_wrap="$sec8_dir/copy-batch-wrap.sh"
+{
+  printf '#!%s\nset -euo pipefail\nPYTHON3_BIN="%s"\nREPO_DIR="$1"\nCI_WORK="$2"\nshift 2\n' \
+    "$real_bash" "$real_python3"
+  "$real_python3" -I -B - "$ci_repo/scripts/ci-local.sh" <<'PY'
+import re, sys
+txt = open(sys.argv[1], encoding="utf-8").read()
+m = re.search(r"^copy_for_scan_batch\(\)\s*\{.*?^PY\n\}", txt, re.M | re.S)
+assert m, "copy_for_scan_batch not found"
+sys.stdout.write(m.group(0) + "\n")
+PY
+  printf 'copy_for_scan_batch "$@"\n'
+} > "$sec8_cb_wrap"
+chmod 0755 -- "$sec8_cb_wrap"
+
+sec8_cb_ext="$sec8_dir/cb-ext"
+sec8_cb_repo="$sec8_dir/cb-repo"
+sec8_cb_work="$sec8_dir/cb-work"
+mkdir -p -m 700 -- "$sec8_cb_ext" "$sec8_cb_repo/realdir" "$sec8_cb_work/wt-scan"
+printf 'outside\n' > "$sec8_cb_ext/outside.txt"
+printf 'clean\n' > "$sec8_cb_repo/clean.txt"
+printf 'inside\n' > "$sec8_cb_repo/realdir/f.txt"
+ln -s "$sec8_cb_ext/outside.txt" "$sec8_cb_repo/leaf.link"
+ln -s "$sec8_cb_repo/realdir" "$sec8_cb_repo/symdir"
+"$real_mkfifo" -m 0600 "$sec8_cb_repo/cb.fifo"
+
+for m_mode in fd2 epipe; do
+  # (1) validate_dir_py: TMPDIR=/ and FLEET_CI_REPO_DIR=/ -> exact rc=1 (never 120)
+  for bad_pair in "TMPDIR=/|FLEET_CI_REPO_DIR=$ci_repo" "HOME=/|FLEET_CI_REPO_DIR=$ci_repo" "HOME=$ci_home|FLEET_CI_REPO_DIR=/"; do
+    kv1="${bad_pair%%|*}"
+    kv2="${bad_pair#*|}"
+    if [[ "$m_mode" == "fd2" ]]; then
+      run_sec7_adv 2 15 "$sec8_dir" "$sec7_out" "$sec7_err" \
+        "HOME=$ci_home" "PATH=$sec7_fx_bin" "LANG=C.UTF-8" "$kv1" "$kv2" \
+        -- "$real_bash" -- "$ci_repo/scripts/ci-local.sh"
+    else
+      run_sec7_epipe 15 "$sec8_dir" "$sec7_out" \
+        "HOME=$ci_home" "PATH=$sec7_fx_bin" "LANG=C.UTF-8" "$kv1" "$kv2" \
+        -- "$real_bash" -- "$ci_repo/scripts/ci-local.sh"
+    fi
+    [[ "$SEC7_RC" -eq 1 ]]
+  done
+
+  # (2) validate_regular_file_py: sym_sub/../dd-scripts/ci-local.sh -> exact rc=1 (never 120)
+  if [[ "$m_mode" == "fd2" ]]; then
+    run_sec7_adv 2 15 "$sec8_rf_dir" "$sec7_out" "$sec7_err" \
+      "HOME=$ci_home" "PATH=$sec7_fx_bin" "LANG=C.UTF-8" "FLEET_CI_REPO_DIR=$ci_repo" \
+      -- "$real_bash" -- "$sec8_rf_dir/sym_sub/../dd-scripts/ci-local.sh"
+  else
+    run_sec7_epipe 15 "$sec8_rf_dir" "$sec7_out" \
+      "HOME=$ci_home" "PATH=$sec7_fx_bin" "LANG=C.UTF-8" "FLEET_CI_REPO_DIR=$ci_repo" \
+      -- "$real_bash" -- "$sec8_rf_dir/sym_sub/../dd-scripts/ci-local.sh"
+  fi
+  [[ "$SEC7_RC" -eq 1 ]]
+
+  # (3) copy_for_scan_batch end-to-end non-git FIFO -> exact rc=1 (never 120, never 124)
+  "$real_mkfifo" -m 0600 "$ci_repo/docs/py120-fifo"
+  if [[ "$m_mode" == "fd2" ]]; then
+    run_sec7_adv 2 20 "$ci_repo" "$sec7_out" "$sec7_err" \
+      "HOME=$ci_home" "PATH=$sec7_fx_bin" "LANG=C.UTF-8" "FLEET_CI_REPO_DIR=$ci_repo" \
+      -- "$real_bash" -- "$ci_repo/scripts/ci-local.sh"
+  else
+    run_sec7_epipe 20 "$ci_repo" "$sec7_out" \
+      "HOME=$ci_home" "PATH=$sec8_epipe_bin" "LANG=C.UTF-8" "FLEET_CI_REPO_DIR=$ci_repo" \
+      -- "$real_bash" -- "$ci_repo/scripts/ci-local.sh"
+  fi
+  rm -f -- "$ci_repo/docs/py120-fifo"
+  [[ "$SEC7_RC" -ne 124 && "$SEC7_RC" -eq 1 ]]
+  grep -Fq 'gitleaks secret scan' "$sec7_out"
+  ! grep -Fq 'with gitleaks dir' "$sec7_out"
+
+  # (4) copy_for_scan_batch end-to-end git FIFO -> exact rc=1 (never 120, never 124)
+  "$real_mkfifo" -m 0600 "$sec7_git_repo/docs/py120-fifo"
+  if [[ "$m_mode" == "fd2" ]]; then
+    run_sec7_adv 2 20 "$sec7_git_repo" "$sec7_out" "$sec7_err" \
+      "HOME=$ci_home" "PATH=$sec7_fx_bin" "LANG=C.UTF-8" "FLEET_CI_REPO_DIR=$sec7_git_repo" \
+      -- "$real_bash" -- "$sec7_git_repo/scripts/ci-local.sh"
+  else
+    run_sec7_epipe 20 "$sec7_git_repo" "$sec7_out" \
+      "HOME=$ci_home" "PATH=$sec8_epipe_bin" "LANG=C.UTF-8" "FLEET_CI_REPO_DIR=$sec7_git_repo" \
+      -- "$real_bash" -- "$sec7_git_repo/scripts/ci-local.sh"
+  fi
+  rm -f -- "$sec7_git_repo/docs/py120-fifo"
+  [[ "$SEC7_RC" -ne 124 && "$SEC7_RC" -eq 1 ]]
+  grep -Fq 'gitleaks secret scan' "$sec7_out"
+  ! grep -Fq 'with gitleaks dir' "$sec7_out"
+
+  # (5) Direct extracted copy_for_scan_batch unit probe: leaf symlink, ancestor symlink, FIFO -> rc=1; clean -> rc=0 stdout '1'
+  for cb_case in "leaf.link|1" "symdir/f.txt|1" "cb.fifo|1" "clean.txt|0"; do
+    cb_rel="${cb_case%%|*}"
+    cb_exp="${cb_case#*|}"
+    rm -rf -- "$sec8_cb_work/wt-scan" && mkdir -p -m 700 -- "$sec8_cb_work/wt-scan"
+    printf '%s\0' "$cb_rel" > "$sec8_cb_work/list.nul"
+    if [[ "$m_mode" == "fd2" ]]; then
+      run_sec7_adv 2 10 "$sec8_cb_repo" "$sec7_out" "$sec7_err" \
+        "PATH=/usr/bin:/bin" \
+        -- "$real_bash" -- "$sec8_cb_wrap" "$sec8_cb_repo" "$sec8_cb_work" "" "$sec8_cb_work/list.nul"
+    else
+      run_sec7_epipe 10 "$sec8_cb_repo" "$sec7_out" \
+        "PATH=/usr/bin:/bin" \
+        -- "$real_bash" -- "$sec8_cb_wrap" "$sec8_cb_repo" "$sec8_cb_work" "" "$sec8_cb_work/list.nul"
+    fi
+    [[ "$SEC7_RC" -ne 124 && "$SEC7_RC" -eq "$cb_exp" ]]
+    if [[ "$cb_exp" -eq 0 ]]; then
+      [[ "$(<"$sec7_out")" == "1" ]]
+    fi
+  done
+
+  # (6) check_repo_symlinks (untracked symlink) under 2>&- & EPIPE -> exact rc=1
+  ln -s /etc/hostname "$ci_repo/docs/py120-sym.txt"
+  if [[ "$m_mode" == "fd2" ]]; then
+    run_sec7_adv 2 15 "$ci_repo" "$sec7_out" "$sec7_err" \
+      "HOME=$ci_home" "PATH=$sec7_fx_bin" "LANG=C.UTF-8" "FLEET_CI_REPO_DIR=$ci_repo" \
+      -- "$real_bash" -- "$ci_repo/scripts/ci-local.sh"
+  else
+    run_sec7_epipe 15 "$ci_repo" "$sec7_out" \
+      "HOME=$ci_home" "PATH=$sec8_epipe_bin" "LANG=C.UTF-8" "FLEET_CI_REPO_DIR=$ci_repo" \
+      -- "$real_bash" -- "$ci_repo/scripts/ci-local.sh"
+  fi
+  rm -f -- "$ci_repo/docs/py120-sym.txt"
+  [[ "$SEC7_RC" -eq 1 ]]
+  grep -Fq 'repo symlink hygiene' "$sec7_out"
+
+  # (7) check_no_gitleaks_overrides (nested .gitleaks.toml) under 2>&- & EPIPE -> exact rc=1
+  : > "$ci_repo/docs/.gitleaks.toml"
+  if [[ "$m_mode" == "fd2" ]]; then
+    run_sec7_adv 2 15 "$ci_repo" "$sec7_out" "$sec7_err" \
+      "HOME=$ci_home" "PATH=$sec7_fx_bin" "LANG=C.UTF-8" "FLEET_CI_REPO_DIR=$ci_repo" \
+      -- "$real_bash" -- "$ci_repo/scripts/ci-local.sh"
+  else
+    run_sec7_epipe 15 "$ci_repo" "$sec7_out" \
+      "HOME=$ci_home" "PATH=$sec8_epipe_bin" "LANG=C.UTF-8" "FLEET_CI_REPO_DIR=$ci_repo" \
+      -- "$real_bash" -- "$ci_repo/scripts/ci-local.sh"
+  fi
+  rm -f -- "$ci_repo/docs/.gitleaks.toml"
+  [[ "$SEC7_RC" -eq 1 ]]
+  grep -Fq 'gitleaks override preflight' "$sec7_out"
+
+  # (8) check_rustfmt (unexpected renderer/extra.rs with rustfmt-stub overlay) under 2>&- & EPIPE -> exact rc=1
+  printf 'fn extra() {}\n' > "$ci_repo/renderer/extra.rs"
+  if [[ "$m_mode" == "fd2" ]]; then
+    run_sec7_adv 2 20 "$ci_repo" "$sec7_out" "$sec7_err" \
+      "HOME=$ci_home" "PATH=$sec8_rfmt_fd2_bin" "LANG=C.UTF-8" "FLEET_CI_REPO_DIR=$ci_repo" \
+      -- "$real_bash" -- "$ci_repo/scripts/ci-local.sh"
+  else
+    run_sec7_epipe 20 "$ci_repo" "$sec7_out" \
+      "HOME=$ci_home" "PATH=$sec8_rfmt_epipe_bin" "LANG=C.UTF-8" "FLEET_CI_REPO_DIR=$ci_repo" \
+      -- "$real_bash" -- "$ci_repo/scripts/ci-local.sh"
+  fi
+  rm -f -- "$ci_repo/renderer/extra.rs"
+  [[ "$SEC7_RC" -eq 1 ]]
+  grep -Fq 'rustfmt --edition 2024 --check (renderer/)' "$sec7_out"
+done
+
+# Clean full CI pass under EPIPE (verifying stub confirms README.md staged & zero symlinks)
+# and under 2>&- (real gitleaks on git repo).
+rm -f -- "$sec8_epipe_gl_log"
+run_sec7_epipe 30 "$ci_repo" "$sec7_out" \
+  "HOME=$ci_home" "PATH=$sec8_epipe_bin" "LANG=C.UTF-8" "FLEET_CI_REPO_DIR=$ci_repo" \
+  -- "$real_bash" -- "$ci_repo/scripts/ci-local.sh"
+[[ "$SEC7_RC" -eq 0 ]]
+[[ -s "$sec8_epipe_gl_log" ]]
+grep -Fq 'README.md' "$sec8_epipe_gl_log"
+grep -Fq '[ci-local] ALL STAGES PASSED' "$sec7_out"
+
+run_sec7_adv 2 30 "$sec7_git_repo" "$sec7_out" "$sec7_err" \
+  "HOME=$ci_home" "PATH=$sec7_fx_bin" "LANG=C.UTF-8" "FLEET_CI_REPO_DIR=$sec7_git_repo" \
+  -- "$real_bash" -- "$sec7_git_repo/scripts/ci-local.sh"
+assert_sec7_ci_ok "8z-clean-git-fd2" "$sec7_out" "$sec7_err"
+
+# 8aa. Non-vacuous hostile mktemp _mk_dir validation (CI_TMPDIR + CI_WORK + call-2 cleanup),
+#      '..' symlink-traversal closure (validate_dir_py + validate_regular_file_py) + clean ../
+#      positive controls, resolve_nonshim /./ & /../ end-to-end + extracted unit probe, & hygiene.
+sec8_mk_dir="$sec8_dir/mktemp-tests"
+sec8_mk_bin="$sec8_mk_dir/mk-bin"
+sec8_mk_home="$sec8_mk_dir/home"
+sec8_mk_adopted="$sec8_mk_home/adopted-tmp"
+sec8_mk_sent="$sec8_mk_dir/sentinel"
+sec8_mk_counter="$sec8_mk_dir/mk.count"
+mkdir -p -m 700 -- "$sec8_mk_dir" "$sec8_mk_home/.cache" "$sec8_mk_adopted" "$sec8_mk_sent"
+printf 'KEEP_SENTINEL\n' > "$sec8_mk_sent/keep.txt"
+make_sec7_bin_without "$sec7_fx_bin" "$sec8_mk_bin" mktemp
+cat > "$sec8_mk_bin/mktemp" <<EOF
+#!${real_bash}
+set -euo pipefail
+n=0
+if [[ -f "${sec8_mk_counter}" ]]; then
+  read -r n < "${sec8_mk_counter}" || n=0
+fi
+n=\$((n + 1))
+printf '%d\n' "\$n" > "${sec8_mk_counter}"
+if (( n != \${SEC8_MK_TARGET_CALL:-1} )); then
+  exec "${real_mktemp}" "\$@"
+fi
+if [[ "\${SEC8_MK_MODE:-}" == "fail_after_create" ]]; then
+  mkdir -p -m 700 -- "\${SEC8_MK_OUT}"
+  printf '%s\n' "\${SEC8_MK_OUT}"
+  exit 1
+fi
+printf '%s\n' "\${SEC8_MK_OUT}"
+exit 0
+EOF
+chmod 0755 -- "$sec8_mk_bin/mktemp"
+
+run_sec8_mk_case() {
+  local label="$1" parent="$2" prefix="$3" target_call="$4"
+  shift 4
+  local -a extra_env=("$@")
+
+  local p_x="$parent/${prefix}x"
+  local p_sym="$parent/${prefix}sym"
+  local p_nl="$parent/${prefix}a"$'\n'"b"
+  local p_fail="$parent/${prefix}failrc"
+  local p_sent_local="$parent/keep-local"
+  mkdir -p -m 700 -- "$p_x" "$p_nl" "$p_sent_local"
+  printf 'KEEP_LOCAL\n' > "$p_sent_local/keep.txt"
+  ln -sfn "$sec8_mk_sent" "$p_sym"
+
+  local p_spec p_name rest_p mk_mode payload got_n
+  for p_spec in \
+    "sentinel|normal|$sec8_mk_sent" \
+    "traversal|normal|${p_x}/../keep-local" \
+    "trailing_slash_sym|normal|${p_sym}/" \
+    "embedded_nl|normal|${p_nl}" \
+    "fail_rc|fail_after_create|${p_fail}"; do
+    p_name="${p_spec%%|*}"
+    rest_p="${p_spec#*|}"
+    mk_mode="${rest_p%%|*}"
+    payload="${rest_p#*|}"
+    rm -f -- "$sec8_mk_counter"
+    rm -rf -- "$p_fail"
+    run_sec7_adv none 15 "$ci_repo" "$sec7_out" "$sec7_err" \
+      "PATH=$sec8_mk_bin" "LANG=C.UTF-8" "FLEET_CI_REPO_DIR=$ci_repo" \
+      "SEC8_MK_TARGET_CALL=$target_call" \
+      "SEC8_MK_MODE=$mk_mode" \
+      "SEC8_MK_OUT=$payload" \
+      "${extra_env[@]}" \
+      -- "$real_bash" -- "$ci_repo/scripts/ci-local.sh"
+    [[ "$SEC7_RC" -eq 1 ]]
+    got_n="$(cat -- "$sec8_mk_counter" 2>/dev/null || echo 0)"
+    [[ "$got_n" -eq "$target_call" ]]
+    [[ -f "$sec8_mk_sent/keep.txt" ]]
+    [[ -f "$p_sent_local/keep.txt" ]]
+    rm -rf -- "$p_fail"
+  done
+  rm -f -- "$p_sym"
+  rm -rf -- "$p_x" "$p_nl" "$p_sent_local"
+}
+
+# Site 1: CI_TMPDIR (TMPDIR unset, call 1)
+run_sec8_mk_case "CI_TMPDIR" "$sec8_mk_home/.cache" "flea-omadesign-ci." 1 "HOME=$sec8_mk_home"
+[[ -z "$(ls -A -- "$sec8_mk_home/.cache")" ]]
+
+# Site 2: CI_WORK (adopted TMPDIR inside HOME, call 1)
+run_sec8_mk_case "CI_WORK" "$sec8_mk_adopted" "flea-ci-work." 1 "HOME=$sec8_mk_home" "TMPDIR=$sec8_mk_adopted"
+[[ -z "$(ls -A -- "$sec8_mk_adopted")" ]]
+[[ -z "$(ls -A -- "$sec8_mk_home/.cache")" ]]
+
+# Site 2 Call-2 failure (unset TMPDIR, target_call=2): Call 1 CI_TMPDIR must still be cleaned by cleanup()
+# while external sentinel returned on Call 2 survives untouched.
+rm -f -- "$sec8_mk_counter"
+run_sec7_adv none 15 "$ci_repo" "$sec7_out" "$sec7_err" \
+  "HOME=$sec8_mk_home" "PATH=$sec8_mk_bin" "LANG=C.UTF-8" "FLEET_CI_REPO_DIR=$ci_repo" \
+  "SEC8_MK_TARGET_CALL=2" "SEC8_MK_MODE=normal" "SEC8_MK_OUT=$sec8_mk_sent" \
+  -- "$real_bash" -- "$ci_repo/scripts/ci-local.sh"
+[[ "$SEC7_RC" -eq 1 ]]
+[[ "$(cat -- "$sec8_mk_counter" 2>/dev/null || echo 0)" -eq 2 ]]
+[[ -f "$sec8_mk_sent/keep.txt" ]]
+[[ -z "$(ls -A -- "$sec8_mk_home/.cache")" ]]
+
+# 8aa.2 '..' symlink-traversal closure (validate_dir_py + validate_regular_file_py) & clean ../ controls.
+sec8_dd="$sec8_dir/dotdot"
+mkdir -p -m 700 -- "$sec8_dd/real_sub" "$sec8_dd/other_sub" "$sec8_dd/dd-scripts"
+ln -s "$sec8_dd/real_sub" "$sec8_dd/sym_sub"
+cp -- "$ci_repo/scripts/ci-local.sh" "$sec8_dd/dd-scripts/ci-local.sh"
+chmod 0755 -- "$sec8_dd/dd-scripts/ci-local.sh"
+sec8_dd_repo="$sec8_dd/repo"
+cp -R -- "$sec7_git_repo" "$sec8_dd_repo"
+printf '#!/usr/bin/env bash\nexit 0\n' > "$sec8_dd_repo/tests/offline.sh"
+chmod 0755 -- "$sec8_dd_repo/tests/offline.sh"
+git -C "$sec8_dd_repo" add -- tests/offline.sh
+git -C "$sec8_dd_repo" commit -q -m "Use 2-line offline stub"
+
+for bad_dd in "$sec8_dd/sym_sub/../repo" "sym_sub/../repo" "./sym_sub/../repo"; do
+  run_sec7_adv none 15 "$sec8_dd" "$sec7_out" "$sec7_err" \
+    "HOME=$ci_home" "PATH=$sec7_fx_bin" "LANG=C.UTF-8" \
+    "FLEET_CI_REPO_DIR=$bad_dd" \
+    -- "$real_bash" -- "$ci_repo/scripts/ci-local.sh"
+  [[ "$SEC7_RC" -eq 1 ]]
+  grep -Fq "refusing '..' component" "$sec7_err"
+done
+
+for bad_scr in \
+  "$sec8_dd/sym_sub/../dd-scripts/ci-local.sh" \
+  "sym_sub/../dd-scripts/ci-local.sh" \
+  "./sym_sub/../dd-scripts/ci-local.sh"; do
+  for bopts in "" "bash_source_fullpath"; do
+    bopts_env=()
+    [[ -n "$bopts" ]] && bopts_env=("BASHOPTS=$bopts")
+    run_sec7_adv none 15 "$sec8_dd" "$sec7_out" "$sec7_err" \
+      "HOME=$ci_home" "PATH=$sec7_fx_bin" "LANG=C.UTF-8" \
+      "FLEET_CI_REPO_DIR=$sec8_dd_repo" \
+      "${bopts_env[@]+"${bopts_env[@]}"}" \
+      -- "$real_bash" -- "$bad_scr"
+    [[ "$SEC7_RC" -eq 1 ]]
+    grep -Fq "refusing '..' component" "$sec7_err"
+  done
+done
+
+# Clean leading ../ and ./../ positive controls from sibling other_sub MUST pass.
+for good_dd in "../repo" "./../repo"; do
+  run_sec7_adv none 30 "$sec8_dd/other_sub" "$sec7_out" "$sec7_err" \
+    "HOME=$ci_home" "PATH=$sec7_fx_bin" "LANG=C.UTF-8" \
+    "FLEET_CI_REPO_DIR=$good_dd" \
+    -- "$real_bash" -- "$ci_repo/scripts/ci-local.sh"
+  assert_sec7_ci_ok "8aa-clean-rel-repo" "$sec7_out" "$sec7_err"
+done
+for good_dd in "../dd-scripts/ci-local.sh" "./../dd-scripts/ci-local.sh"; do
+  run_sec7_adv none 30 "$sec8_dd/other_sub" "$sec7_out" "$sec7_err" \
+    "HOME=$ci_home" "PATH=$sec7_fx_bin" "LANG=C.UTF-8" \
+    "FLEET_CI_REPO_DIR=$sec8_dd_repo" \
+    -- "$real_bash" -- "$good_dd"
+  assert_sec7_ci_ok "8aa-clean-rel-script" "$sec7_out" "$sec7_err"
+done
+
+# 8aa.3 resolve_nonshim /./ & /../ rejection: BOTH end-to-end (fail-closed & skip-to-real)
+#       AND direct extracted-function unit probe bypassing bootstrap_path().
+sec8_dot_hits="$sec8_dir/dot-decoy.hits"
+sec8_dot_decoy="$sec8_dir/dot-decoy/sub"
+make_sec7_decoy_dir "$sec8_dot_decoy" "$sec8_dot_hits" "DOT_DECOY" python3 git gitleaks node jq flock find
+rm -f -- "$sec8_dot_hits"
+
+for dot_path_seg in "$sec8_dir/dot-decoy/./sub" "$sec8_dir/dot-decoy/sub/../sub"; do
+  run_sec7_adv none 15 "$ci_repo" "$sec7_out" "$sec7_err" \
+    "HOME=$ci_home" "PATH=${dot_path_seg}:${sec7_no_py_bin}" "LANG=C.UTF-8" \
+    "FLEET_CI_REPO_DIR=$ci_repo" \
+    -- "$real_bash" -- "$ci_repo/scripts/ci-local.sh"
+  [[ "$SEC7_RC" -eq 1 ]]
+  grep -Fq 'Required non-shim tool not found on PATH: python3' "$sec7_err"
+  [[ ! -s "$sec8_dot_hits" ]]
+
+  run_sec7_adv none 30 "$ci_repo" "$sec7_out" "$sec7_err" \
+    "HOME=$ci_home" "PATH=${dot_path_seg}:${sec7_fx_bin}" "LANG=C.UTF-8" \
+    "FLEET_CI_REPO_DIR=$ci_repo" \
+    -- "$real_bash" -- "$ci_repo/scripts/ci-local.sh"
+  [[ ! -s "$sec8_dot_hits" ]]
+  assert_sec7_ci_ok "8aa-dot-path-skip" "$sec7_out" "$sec7_err"
+done
+
+sec8_res_probe="$sec8_dir/resolver-unit.sh"
+{
+  printf '#!%s\nset -euo pipefail\n' "$real_bash"
+  "$real_python3" -I -B - "$ci_repo/scripts/ci-local.sh" <<'PY'
+import re, sys
+txt = open(sys.argv[1], encoding="utf-8").read()
+for fn in ("_init_readlink_bin", "is_valid_nonshim_bin", "resolve_nonshim"):
+    m = re.search(rf"^{fn}\(\)\s*\{{.*?^\}}", txt, re.M | re.S)
+    assert m, f"{fn} not found"
+    sys.stdout.write(m.group(0) + "\n")
+PY
+  cat <<EOF
+_init_readlink_bin
+PATH="${sec8_dir}/dot-decoy/./sub:${sec8_dir}/dot-decoy/sub/../sub:${sec7_fx_bin}"
+got="\$(resolve_nonshim python3)"
+[[ "\$got" == "${sec7_fx_bin}/python3" ]] || { echo "BAD_SKIP:\$got" >&2; exit 1; }
+PATH="${sec8_dir}/dot-decoy/./sub:${sec8_dir}/dot-decoy/sub/../sub"
+if resolve_nonshim python3 >/dev/null 2>&1; then
+  echo "BAD_ALLOW_DOT" >&2
+  exit 1
+fi
+if is_valid_nonshim_bin "${sec8_dir}/dot-decoy/./sub/python3" || is_valid_nonshim_bin "${sec8_dir}/dot-decoy/sub/../sub/python3"; then
+  echo "BAD_IS_VALID" >&2
+  exit 1
+fi
+echo "RESOLVER_DOT_OK"
+EOF
+} > "$sec8_res_probe"
+chmod 0755 -- "$sec8_res_probe"
+run_sec7_adv none 10 "$sec8_dir" "$sec7_out" "$sec7_err" "PATH=/usr/bin:/bin" \
+  -- "$real_bash" -- "$sec8_res_probe"
+[[ "$SEC7_RC" -eq 0 ]]
+grep -Fq 'RESOLVER_DOT_OK' "$sec7_out"
+[[ ! -s "$sec8_dot_hits" ]]
+
+# Restore 2-line stub and confirm zero leaked temp dirs across all isolated scratch/cache directories.
 printf '#!/usr/bin/env bash\nexit 0\n' > "$ci_repo/tests/offline.sh"
 chmod 0755 "$ci_repo/tests/offline.sh"
 [[ -z "$(ls -A "$ci_home/.cache")" ]]
+[[ -z "$(ls -A "$sec8_mk_home/.cache")" ]]
+[[ -z "$(ls -A "$sec8_mk_adopted")" ]]
 
 echo 'ci-local.sh and build.sh regression checks passed.'
 
