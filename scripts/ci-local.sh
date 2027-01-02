@@ -509,6 +509,7 @@ SORT_BIN="$(resolve_nonshim sort)" || die "Required tool not found on PATH: sort
 BASH_BIN="$(resolve_nonshim bash)" || die "Required tool not found on PATH: bash"
 NODE_BIN="$(resolve_nonshim node)" || die "Required tool not found on PATH: node"
 GIT_BIN="$(resolve_nonshim git)" || die "Required tool not found on PATH: git"
+[[ -n "$GIT_BIN" && "$GIT_BIN" == /*/* ]] || die "Invalid GIT_BIN path: $GIT_BIN"
 JQ_BIN="$(resolve_nonshim jq)" || die "Required tool not found on PATH: jq"
 FLOCK_BIN="$(resolve_nonshim flock)" || die "Required tool not found on PATH: flock"
 GITLEAKS_BIN="$(resolve_gitleaks)" || die "Required tool not found on PATH: gitleaks"
@@ -524,6 +525,7 @@ validate_dir_py() {
 import os
 import stat
 import sys
+import warnings
 
 
 def err_write(msg):
@@ -536,6 +538,19 @@ def err_write(msg):
             view = view[n:]
     except OSError:
         pass
+
+
+_orig_showwarning = warnings.showwarning
+
+
+def _showwarning(message, category, filename, lineno, file=None, line=None):
+    if file is None:
+        err_write(warnings.formatwarning(message, category, filename, lineno, line))
+    else:
+        _orig_showwarning(message, category, filename, lineno, file=file, line=line)
+
+
+warnings.showwarning = _showwarning
 
 
 def fail(msg):
@@ -637,6 +652,7 @@ validate_regular_file_py() {
 import os
 import stat
 import sys
+import warnings
 
 
 def err_write(msg):
@@ -649,6 +665,19 @@ def err_write(msg):
             view = view[n:]
     except OSError:
         pass
+
+
+_orig_showwarning = warnings.showwarning
+
+
+def _showwarning(message, category, filename, lineno, file=None, line=None):
+    if file is None:
+        err_write(warnings.formatwarning(message, category, filename, lineno, line))
+    else:
+        _orig_showwarning(message, category, filename, lineno, file=file, line=line)
+
+
+warnings.showwarning = _showwarning
 
 
 raw, label = sys.argv[1], sys.argv[2]
@@ -828,11 +857,11 @@ if (( use_caller_tmp == 0 )); then
   _mk_canon="$(validate_dir_py tmpdir "$_mk_dir" "temporary directory")" || _py_rc=$?
   (( _py_rc == 0 )) || exit "$_py_rc"
   [[ "$_mk_canon" == "$_mk_dir" ]] || die "Failed to validate private temporary directory: $_mk_dir"
-  if [[ "$_mk_dir" == "$REPO_DIR" || "$_mk_dir" == "$REPO_DIR/"* ]]; then
-    die "Refusing TMPDIR inside repository directory: $_mk_dir (repo: $REPO_DIR)"
+  if [[ "$_mk_dir" == "$REPO_DIR" || "$_mk_dir" == "$REPO_DIR/"* || "$REPO_DIR" == "$_mk_dir/"* ]]; then
+    die "Refusing TMPDIR overlapping repository directory: $_mk_dir (repo: $REPO_DIR)"
   fi
   CI_TMPDIR="$_mk_dir"
-  builtin unset -v -- _mk_dir _mk_rc _mk_canon
+  builtin unset -v -- _mk_dir _mk_rc _mk_canon _py_rc
   BASE_TMPDIR="$CI_TMPDIR"
 fi
 if [[ "$BASE_TMPDIR" == "$REPO_DIR" || "$BASE_TMPDIR" == "$REPO_DIR/"* ]]; then
@@ -865,9 +894,9 @@ if [[ "$_mk_canon" != "$_mk_dir" ]]; then
   umask "$old_umask"
   die "Failed to validate private CI work directory: $_mk_dir"
 fi
-if [[ "$_mk_dir" == "$REPO_DIR" || "$_mk_dir" == "$REPO_DIR/"* ]]; then
+if [[ "$_mk_dir" == "$REPO_DIR" || "$_mk_dir" == "$REPO_DIR/"* || "$REPO_DIR" == "$_mk_dir/"* ]]; then
   umask "$old_umask"
-  die "Refusing CI work directory inside repository directory: $_mk_dir (repo: $REPO_DIR)"
+  die "Refusing CI work directory overlapping repository directory: $_mk_dir (repo: $REPO_DIR)"
 fi
 CI_WORK="$_mk_dir"
 builtin unset -v -- _mk_dir _mk_rc _mk_canon _py_rc
@@ -925,6 +954,47 @@ opt_qmllint=0
 opt_portal_cc=0
 opt_dbus_gi=0
 
+probe_dbus_gi_py() {
+  "$PYTHON3_BIN" -I -B - <<'PY'
+import os
+import sys
+import warnings
+
+
+def err_write(msg):
+    try:
+        view = memoryview(msg.encode("utf-8", "replace"))
+        while view:
+            n = os.write(2, view)
+            if n <= 0:
+                break
+            view = view[n:]
+    except OSError:
+        pass
+
+
+_orig_showwarning = warnings.showwarning
+
+
+def _showwarning(message, category, filename, lineno, file=None, line=None):
+    if file is None:
+        err_write(warnings.formatwarning(message, category, filename, lineno, line))
+    else:
+        _orig_showwarning(message, category, filename, lineno, file=file, line=line)
+
+
+warnings.showwarning = _showwarning
+
+try:
+    import gi
+
+    gi.require_version("Gio", "2.0")
+    from gi.repository import Gio, GLib
+except Exception:
+    sys.exit(1)
+PY
+}
+
 probe_optional_tools() {
   RUSTFMT_BIN="$(resolve_nonshim rustfmt || true)"
   opt_rustfmt=0; { [[ -n "$RUSTFMT_BIN" ]] && "$RUSTFMT_BIN" --version >/dev/null 2>&1; } && opt_rustfmt=1
@@ -941,7 +1011,7 @@ probe_optional_tools() {
   PKG_CONFIG_BIN="$(resolve_nonshim pkg-config || true)"
   opt_portal_cc=0; { [[ -n "$CC_BIN" && -n "$PKG_CONFIG_BIN" ]] && "$PKG_CONFIG_BIN" --exists gio-2.0 2>/dev/null; } && opt_portal_cc=1
   DBUS_RUN_SESSION_BIN="$(resolve_nonshim dbus-run-session || true)"
-  opt_dbus_gi=0; { [[ -n "$DBUS_RUN_SESSION_BIN" ]] && "$PYTHON3_BIN" -I -B -c 'import gi; gi.require_version("Gio", "2.0"); from gi.repository import Gio, GLib' >/dev/null 2>&1; } && opt_dbus_gi=1
+  opt_dbus_gi=0; { [[ -n "$DBUS_RUN_SESSION_BIN" ]] && probe_dbus_gi_py >/dev/null 2>&1; } && opt_dbus_gi=1
 
   check_optional_tool "rustfmt" "renderer/ formatting check" "$opt_rustfmt"
   check_optional_tool "xmllint" "tests/offline.sh" "$opt_xmllint"
@@ -1165,6 +1235,7 @@ import os
 import shutil
 import stat
 import sys
+import warnings
 
 
 def err_write(msg):
@@ -1179,9 +1250,30 @@ def err_write(msg):
         pass
 
 
+_orig_showwarning = warnings.showwarning
+
+
+def _showwarning(message, category, filename, lineno, file=None, line=None):
+    if file is None:
+        err_write(warnings.formatwarning(message, category, filename, lineno, line))
+    else:
+        _orig_showwarning(message, category, filename, lineno, file=file, line=line)
+
+
+warnings.showwarning = _showwarning
+
+
 def fail(msg):
     err_write(f"ERROR [ci-local]: {msg}\n")
     sys.exit(1)
+
+
+def _safe_close(fd):
+    if fd >= 0:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
 
 
 if not (hasattr(os, "O_NOFOLLOW") and hasattr(os, "O_DIRECTORY") and hasattr(os, "O_NONBLOCK")):
@@ -1245,9 +1337,10 @@ def stage_one(root_fd, scan_root_fd, rel):
                 next_fd = os.open(comp, dir_flags, dir_fd=cur_fd)
             except OSError as exc:
                 fail(f"refusing unsafe or symlinked directory component '{comp}' in {rel}: {exc}")
-            if cur_fd != root_fd:
-                os.close(cur_fd)
+            prev_fd = cur_fd
             cur_fd = next_fd
+            if prev_fd != root_fd:
+                _safe_close(prev_fd)
 
         try:
             leaf_fd = os.open(parts[-1], leaf_flags, dir_fd=cur_fd)
@@ -1283,9 +1376,10 @@ def stage_one(root_fd, scan_root_fd, rel):
                 next_dst_fd = os.open(comp, dir_flags, dir_fd=dst_cur_fd)
             except OSError as exc:
                 fail(f"failed to open staging directory '{comp}' for {rel}: {exc}")
-            if dst_cur_fd != scan_root_fd:
-                os.close(dst_cur_fd)
+            prev_dst_fd = dst_cur_fd
             dst_cur_fd = next_dst_fd
+            if prev_dst_fd != scan_root_fd:
+                _safe_close(prev_dst_fd)
 
         try:
             dst_fd = os.open(parts[-1], dst_flags, 0o600, dir_fd=dst_cur_fd)
@@ -1299,16 +1393,20 @@ def stage_one(root_fd, scan_root_fd, rel):
                     shutil.copyfileobj(src, dst, length=1024 * 1024)
         except OSError as exc:
             fail(f"failed to copy file during secret scan: {rel} ({exc})")
+        return True
     finally:
-        if dst_fd >= 0:
-            os.close(dst_fd)
-        if leaf_fd >= 0:
-            os.close(leaf_fd)
-        if dst_cur_fd != scan_root_fd:
-            os.close(dst_cur_fd)
-        if cur_fd != root_fd:
-            os.close(cur_fd)
-    return True
+        try:
+            _safe_close(dst_fd)
+        finally:
+            try:
+                _safe_close(leaf_fd)
+            finally:
+                try:
+                    if dst_cur_fd != scan_root_fd:
+                        _safe_close(dst_cur_fd)
+                finally:
+                    if cur_fd != root_fd:
+                        _safe_close(cur_fd)
 
 
 root_fd = -1
@@ -1345,10 +1443,10 @@ try:
         if stage_one(root_fd, scan_root_fd, rel):
             copied += 1
 finally:
-    if scan_root_fd >= 0:
-        os.close(scan_root_fd)
-    if root_fd >= 0:
-        os.close(root_fd)
+    try:
+        _safe_close(scan_root_fd)
+    finally:
+        _safe_close(root_fd)
 
 sys.stdout.write(str(copied))
 PY
